@@ -1,0 +1,124 @@
+package com.qingteng.cacheenhance.jetcache.autorefresh.integration;
+
+import com.alicp.jetcache.anno.Cached;
+import com.alicp.jetcache.anno.config.EnableMethodCache;
+import com.qingteng.cacheenhance.jetcache.autorefresh.CachedAutoRefresh;
+import com.qingteng.cacheenhance.jetcache.autorefresh.CachedAutoRefreshManager;
+import com.qingteng.cacheenhance.jetcache.autorefresh.AutoRefreshTaskDefinition;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Bean;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+
+@SpringBootTest(
+        classes = RedisCachedAutoRefreshIntegrationTest.TestApplication.class,
+        properties = {
+                "jetcache.remote.default.type=redis.consistency",
+                "jetcache.remote.default.uri=${JETCACHE_REDIS_URI:redis://127.0.0.1:6379/0}",
+                "spring.redis.url=${JETCACHE_REDIS_URI:redis://127.0.0.1:6379/0}",
+                "jetcache.remote.default.keyPrefix=${JETCACHE_REDIS_KEY_PREFIX:it:consistency:20260509:}",
+                "jetcache.remote.default.expireAfterWriteInMillis=60000",
+                "jetcache.remote.default.valueEncoder=JAVA",
+                "jetcache.remote.default.valueDecoder=JAVA",
+                "jetcache.remote.default.keyConvertor=FASTJSON2",
+                "jetcache.remote.default.versionTtlExtraInMillis=30000",
+                "jetcache.remote.default.poolConfig.maxTotal=4",
+                "jetcache.auto-refresh.pool-size=1",
+                "jetcache.auto-refresh.leader-key=${JETCACHE_REDIS_KEY_PREFIX:it:consistency:20260509:}auto-refresh:leader:${random.uuid}",
+                "jetcache.auto-refresh.leader-acquire-jitter-in-millis=0"
+        }
+)
+class RedisCachedAutoRefreshIntegrationTest {
+
+    private static final String RUN_ID = UUID.randomUUID().toString();
+    private static final String VALID_ID = "auto-valid-" + RUN_ID;
+    private static final String FILTERED_ID = "skip";
+
+    @Autowired
+    private CachedAutoRefreshManager autoRefreshManager;
+
+    @Autowired
+    private AutoRefreshUserService userService;
+
+    @Test
+    @DisplayName("场景：自动刷新创建时剔除 condition=false 入参；方式：启动真实 Spring/JetCache 上下文，校验任务只保留有效入参")
+    void conditionFalseArgsAreRejectedWhenTaskCreated() {
+        List<AutoRefreshTaskDefinition> definitions = autoRefreshManager.getDefinitions();
+
+        assertFalse(definitions.isEmpty());
+        assertEquals(1, definitions.get(0).getEntries().size());
+    }
+
+    @Test
+    @DisplayName("场景：自动刷新执行 remove 后调用 @Cached 代理方法；方式：先缓存旧值再改 DB，手动触发 refreshNow 后校验缓存变为新值且回源次数增加一次")
+    void refreshNowRemovesAndInvokesCachedProxyMethod() {
+        userService.reset(VALID_ID, "old");
+        assertEquals("old", userService.getUser(VALID_ID));
+        assertEquals(1, userService.loadCount(VALID_ID));
+
+        userService.reset(VALID_ID, "new");
+        autoRefreshManager.refreshNow();
+
+        assertEquals("new", userService.getUser(VALID_ID));
+        assertEquals(2, userService.loadCount(VALID_ID));
+    }
+
+    @SpringBootApplication
+    @EnableMethodCache(basePackages = "com.qingteng.cacheenhance.jetcache.autorefresh.integration", order = 0)
+    static class TestApplication {
+
+        @Bean
+        AutoRefreshUserService autoRefreshUserService() {
+            return new AutoRefreshUserService();
+        }
+
+        @Bean
+        AutoRefreshArgs autoRefreshArgs() {
+            return new AutoRefreshArgs();
+        }
+    }
+
+    static class AutoRefreshArgs {
+        public List<List<Object>> userArgs() {
+            return Arrays.asList(
+                    Collections.singletonList(VALID_ID),
+                    Collections.singletonList(FILTERED_ID)
+            );
+        }
+    }
+
+    static class AutoRefreshUserService {
+        private final Map<String, String> db = new ConcurrentHashMap<>();
+        private final Map<String, AtomicInteger> loads = new ConcurrentHashMap<>();
+
+        @Cached(name = "auto-user:", key = "#id", condition = "#id != 'skip'", expire = 300, timeUnit = TimeUnit.SECONDS)
+        @CachedAutoRefresh(args = "@autoRefreshArgs.userArgs()", initialDelay = 3_600, interval = 3_600, minInterval = 1, timeUnit = TimeUnit.SECONDS)
+        public String getUser(String id) {
+            loads.computeIfAbsent(id, ignored -> new AtomicInteger()).incrementAndGet();
+            return db.get(id);
+        }
+
+        void reset(String id, String value) {
+            db.put(id, value);
+        }
+
+        int loadCount(String id) {
+            AtomicInteger count = loads.get(id);
+            return count == null ? 0 : count.get();
+        }
+    }
+}

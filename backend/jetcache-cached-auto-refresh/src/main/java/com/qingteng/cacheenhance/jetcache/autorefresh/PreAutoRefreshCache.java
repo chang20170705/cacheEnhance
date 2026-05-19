@@ -1,0 +1,35 @@
+package com.qingteng.cacheenhance.jetcache.autorefresh;
+
+import com.alicp.jetcache.Cache;
+import com.alicp.jetcache.CacheResult;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.util.ReflectionUtils;
+
+import java.lang.reflect.InvocationTargetException;
+
+public class PreAutoRefreshCache {
+
+    private static final Logger logger = LoggerFactory.getLogger(PreAutoRefreshCache.class);
+
+    public void refresh(AutoRefreshTaskDefinition definition, AutoRefreshTaskEntry entry) {
+        Cache cache = definition.getCache();
+        CacheResult removeResult = cache.REMOVE(entry.getCacheKey());
+        if (!removeResult.isSuccess()) {
+            logger.warn("cached auto refresh remove failed, taskId={}, cacheKey={}, result={}",
+                    definition.getTaskId(), entry.getCacheKey(), removeResult.getResultCode());
+            return;
+        }
+        try {
+            ReflectionUtils.makeAccessible(definition.getInvocationMethod());
+            definition.getInvocationMethod().invoke(definition.getProxyBean(), entry.getArgs());
+        } catch (InvocationTargetException e) {
+            Throwable target = e.getTargetException();
+            logger.warn("cached auto refresh invoke failed, taskId={}, cacheKey={}, error={}",
+                    definition.getTaskId(), entry.getCacheKey(), target.toString(), target);
+        } catch (Exception e) {
+            logger.warn("cached auto refresh invoke failed, taskId={}, cacheKey={}",
+                    definition.getTaskId(), entry.getCacheKey(), e);
+        }
+    }
+}

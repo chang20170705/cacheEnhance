@@ -1,0 +1,327 @@
+package com.qingteng.cacheenhance.jetcache.consistency.redis;
+
+import com.qingteng.cacheenhance.jetcache.redis.JetCacheEnhancerRedisService;
+import com.qingteng.cacheenhance.jetcache.redis.RedisScriptOutput;
+import com.qingteng.cacheenhance.jetcache.redis.lettuce.LettuceJetCacheEnhancerRedisService;
+
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor {
+
+    private static final byte[] READ_VERSION_SCRIPT = (
+            "local v = redis.call('get', KEYS[1]);" +
+            "if not v then redis.call('set', KEYS[1], '0'); v = '0'; end;" +
+            "if ARGV[1] ~= '-1' then redis.call('pexpire', KEYS[1], ARGV[1]); end;" +
+            "return v;"
+    ).getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] INCR_VERSION_SCRIPT = (
+            "local v = redis.call('incr', KEYS[1]);" +
+            "if ARGV[1] ~= '-1' then redis.call('pexpire', KEYS[1], ARGV[1]); end;" +
+            "return v;"
+    ).getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] HAS_ACTIVE_WRITE_SCRIPT = (
+            "redis.replicate_commands();" +
+            "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
+            "redis.call('zremrangebyscore', KEYS[1], 0, '(' .. tostring(now - ARGV[2]));" +
+            "local c = redis.call('zcard', KEYS[1]);" +
+            "if c == 0 then redis.call('del', KEYS[1]); else redis.call('pexpire', KEYS[1], ARGV[3]); end;" +
+            "return c;"
+    ).getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] READ_SNAPSHOT_SCRIPT = (
+            "redis.replicate_commands();" +
+            "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
+            "redis.call('zremrangebyscore', KEYS[2], 0, '(' .. tostring(now - ARGV[3]));" +
+            "local c = redis.call('zcard', KEYS[2]);" +
+            "if c == 0 then redis.call('del', KEYS[2]); else redis.call('pexpire', KEYS[2], ARGV[4]); end;" +
+            "local v = redis.call('get', KEYS[1]);" +
+            "if not v then redis.call('set', KEYS[1], '0'); v = '0'; end;" +
+            "if ARGV[1] ~= '-1' then redis.call('pexpire', KEYS[1], ARGV[1]); end;" +
+            "return {v, c};"
+    ).getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] BEGIN_WRITE_SCRIPT = (
+            "redis.replicate_commands();" +
+            "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
+            "redis.call('zremrangebyscore', KEYS[2], 0, '(' .. tostring(now - ARGV[4]));" +
+            "local c = redis.call('zcard', KEYS[2]);" +
+            "redis.call('zadd', KEYS[2], now, ARGV[2]);" +
+            "redis.call('pexpire', KEYS[2], ARGV[5]);" +
+            "local v = redis.call('incr', KEYS[1]);" +
+            "if ARGV[1] ~= '-1' then redis.call('pexpire', KEYS[1], ARGV[1]); end;" +
+            "return {v, c};"
+    ).getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] INVALIDATE_SCRIPT = (
+            "redis.replicate_commands();" +
+            "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
+            "redis.call('zremrangebyscore', KEYS[3], 0, '(' .. tostring(now - ARGV[3]));" +
+            "redis.call('del', KEYS[1]);" +
+            "redis.call('incr', KEYS[2]);" +
+            "if ARGV[1] ~= '-1' then redis.call('pexpire', KEYS[2], ARGV[1]); end;" +
+            "if redis.call('zcard', KEYS[3]) == 0 then redis.call('del', KEYS[3]); else redis.call('pexpire', KEYS[3], ARGV[4]); end;" +
+            "return 1;"
+    ).getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] READ_LOAD_CAS_PUT_SCRIPT = (
+            "redis.replicate_commands();" +
+            "local current = redis.call('get', KEYS[2]);" +
+            "if not current then current = '0'; end;" +
+            "if tostring(current) == tostring(ARGV[1]) then " +
+            "  if ARGV[3] == '-1' then redis.call('set', KEYS[1], ARGV[2]); else redis.call('psetex', KEYS[1], ARGV[3], ARGV[2]); end;" +
+            "  if ARGV[4] ~= '-1' then redis.call('pexpire', KEYS[2], ARGV[4]); end;" +
+            "  return 1;" +
+            "else " +
+            "  return 0;" +
+            "end;"
+    ).getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] DIRECT_CAS_PUT_SCRIPT = (
+            "redis.replicate_commands();" +
+            "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
+            "redis.call('zremrangebyscore', KEYS[3], 0, '(' .. tostring(now - ARGV[7]));" +
+            "local current = redis.call('get', KEYS[2]);" +
+            "if not current then current = '0'; end;" +
+            "if tostring(current) == tostring(ARGV[1]) then " +
+            "  if ARGV[3] == '-1' then redis.call('set', KEYS[1], ARGV[2]); else redis.call('psetex', KEYS[1], ARGV[3], ARGV[2]); end;" +
+            "  if ARGV[4] ~= '-1' then redis.call('pexpire', KEYS[2], ARGV[4]); end;" +
+            "  redis.call('zrem', KEYS[3], ARGV[5]); if redis.call('zcard', KEYS[3]) == 0 then redis.call('del', KEYS[3]); else redis.call('pexpire', KEYS[3], ARGV[8]); end;" +
+            "  return 1;" +
+            "else " +
+            "  redis.call('zrem', KEYS[3], ARGV[5]); if redis.call('zcard', KEYS[3]) == 0 then redis.call('del', KEYS[3]); else redis.call('pexpire', KEYS[3], ARGV[8]); end;" +
+            "  return 0;" +
+            "end;"
+    ).getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] UPDATE_CAS_PUT_OR_DELETE_SCRIPT = (
+            "redis.replicate_commands();" +
+            "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
+            "redis.call('zremrangebyscore', KEYS[3], 0, '(' .. tostring(now - ARGV[7]));" +
+            "local current = redis.call('get', KEYS[2]);" +
+            "if not current then current = '0'; end;" +
+            "if tostring(current) == tostring(ARGV[1]) then " +
+            "  if ARGV[3] == '-1' then redis.call('set', KEYS[1], ARGV[2]); else redis.call('psetex', KEYS[1], ARGV[3], ARGV[2]); end;" +
+            "  if ARGV[4] ~= '-1' then redis.call('pexpire', KEYS[2], ARGV[4]); end;" +
+            "  redis.call('zrem', KEYS[3], ARGV[5]); if redis.call('zcard', KEYS[3]) == 0 then redis.call('del', KEYS[3]); else redis.call('pexpire', KEYS[3], ARGV[8]); end;" +
+            "  return 1;" +
+            "else " +
+            "  redis.call('del', KEYS[1]);" +
+            "  redis.call('zrem', KEYS[3], ARGV[5]); if redis.call('zcard', KEYS[3]) == 0 then redis.call('del', KEYS[3]); else redis.call('pexpire', KEYS[3], ARGV[8]); end;" +
+            "  return 0;" +
+            "end;"
+    ).getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] END_WRITE_SCRIPT = (
+            "redis.replicate_commands();" +
+            "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
+            "redis.call('zremrangebyscore', KEYS[1], 0, '(' .. tostring(now - ARGV[3]));" +
+            "redis.call('zrem', KEYS[1], ARGV[1]);" +
+            "if redis.call('zcard', KEYS[1]) == 0 then redis.call('del', KEYS[1]); else redis.call('pexpire', KEYS[1], ARGV[4]); end;" +
+            "return 1;"
+    ).getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] DELETE_AND_END_WRITE_SCRIPT = (
+            "redis.replicate_commands();" +
+            "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
+            "redis.call('zremrangebyscore', KEYS[2], 0, '(' .. tostring(now - ARGV[3]));" +
+            "redis.call('del', KEYS[1]);" +
+            "redis.call('zrem', KEYS[2], ARGV[1]);" +
+            "if redis.call('zcard', KEYS[2]) == 0 then redis.call('del', KEYS[2]); else redis.call('pexpire', KEYS[2], ARGV[4]); end;" +
+            "return 1;"
+    ).getBytes(StandardCharsets.UTF_8);
+
+    private final JetCacheEnhancerRedisService redisService;
+
+    public LettuceConsistencyRedisExecutor(Object commands) {
+        this(new LettuceJetCacheEnhancerRedisService(commands));
+    }
+
+    public LettuceConsistencyRedisExecutor(JetCacheEnhancerRedisService redisService) {
+        this.redisService = redisService;
+    }
+
+    @Override
+    public byte[] get(byte[] cacheKey) {
+        return redisService.get(cacheKey);
+    }
+
+    @Override
+    public long readVersion(byte[] versionKey, long versionTtlMillis) {
+        Object result = redisService.eval(READ_VERSION_SCRIPT, RedisScriptOutput.VALUE,
+                new byte[][]{versionKey}, toBytes(versionTtlMillis));
+        return parseLong(result);
+    }
+
+    @Override
+    public ReadSnapshot readSnapshot(byte[] versionKey,
+                                     byte[] writeMarkerKey,
+                                     long versionTtlMillis,
+                                     long nowMillis,
+                                     long writeMarkerTimeoutMillis,
+                                     long writeMarkerKeyTtlMillis) {
+        Object result = redisService.eval(READ_SNAPSHOT_SCRIPT, RedisScriptOutput.MULTI,
+                new byte[][]{versionKey, writeMarkerKey},
+                toBytes(versionTtlMillis),
+                toBytes(nowMillis),
+                toBytes(writeMarkerTimeoutMillis),
+                toBytes(writeMarkerKeyTtlMillis));
+        if (!(result instanceof List) || ((List<?>) result).size() < 2) {
+            throw new IllegalStateException("unexpected readSnapshot result: " + result);
+        }
+        List<?> values = (List<?>) result;
+        return new ReadSnapshot(parseLong(values.get(0)), parseLong(values.get(1)) > 0L);
+    }
+
+    @Override
+    public long incrVersion(byte[] versionKey, long versionTtlMillis) {
+        Object result = redisService.eval(INCR_VERSION_SCRIPT, RedisScriptOutput.INTEGER,
+                new byte[][]{versionKey}, toBytes(versionTtlMillis));
+        return parseLong(result);
+    }
+
+    @Override
+    public boolean hasActiveWrite(byte[] writeMarkerKey,
+                                  long nowMillis,
+                                  long writeMarkerTimeoutMillis,
+                                  long writeMarkerKeyTtlMillis) {
+        Object result = redisService.eval(HAS_ACTIVE_WRITE_SCRIPT, RedisScriptOutput.INTEGER,
+                new byte[][]{writeMarkerKey},
+                toBytes(nowMillis),
+                toBytes(writeMarkerTimeoutMillis),
+                toBytes(writeMarkerKeyTtlMillis));
+        return parseLong(result) > 0L;
+    }
+
+    @Override
+    public WriteSnapshot beginWrite(byte[] versionKey,
+                                    byte[] writeMarkerKey,
+                                    String ownerId,
+                                    long nowMillis,
+                                    long writeMarkerTimeoutMillis,
+                                    long writeMarkerKeyTtlMillis,
+                                    long versionTtlMillis) {
+        Object result = redisService.eval(BEGIN_WRITE_SCRIPT, RedisScriptOutput.MULTI,
+                new byte[][]{versionKey, writeMarkerKey},
+                toBytes(versionTtlMillis),
+                ownerId.getBytes(StandardCharsets.UTF_8),
+                toBytes(nowMillis),
+                toBytes(writeMarkerTimeoutMillis),
+                toBytes(writeMarkerKeyTtlMillis));
+        if (!(result instanceof List) || ((List<?>) result).size() < 2) {
+            throw new IllegalStateException("unexpected beginWrite result: " + result);
+        }
+        List<?> values = (List<?>) result;
+        return new WriteSnapshot(parseLong(values.get(0)), parseLong(values.get(1)) > 0L);
+    }
+
+    @Override
+    public CasPutOutcome casPut(byte[] cacheKey,
+                                byte[] versionKey,
+                                byte[] writeMarkerKey,
+                                long expectedVersion,
+                                String ownerId,
+                                byte[] value,
+                                long cacheTtlMillis,
+                                long versionTtlMillis,
+                                long nowMillis,
+                                long writeMarkerTimeoutMillis,
+                                long writeMarkerKeyTtlMillis,
+                                CasPutMode mode) {
+        Object result;
+        if (mode == CasPutMode.READ_LOAD) {
+            result = redisService.eval(READ_LOAD_CAS_PUT_SCRIPT, RedisScriptOutput.INTEGER,
+                    new byte[][]{cacheKey, versionKey},
+                    toBytes(expectedVersion),
+                    value,
+                    toBytes(cacheTtlMillis),
+                    toBytes(versionTtlMillis));
+        } else {
+            byte[] script = mode == CasPutMode.WRITE_UPDATE ? UPDATE_CAS_PUT_OR_DELETE_SCRIPT : DIRECT_CAS_PUT_SCRIPT;
+            result = redisService.eval(script, RedisScriptOutput.INTEGER,
+                    new byte[][]{cacheKey, versionKey, writeMarkerKey},
+                    toBytes(expectedVersion),
+                    value,
+                    toBytes(cacheTtlMillis),
+                    toBytes(versionTtlMillis),
+                    ownerId == null ? new byte[0] : ownerId.getBytes(StandardCharsets.UTF_8),
+                    toBytes(nowMillis),
+                    toBytes(writeMarkerTimeoutMillis),
+                    toBytes(writeMarkerKeyTtlMillis));
+        }
+        long code = parseLong(result);
+        if (code == 1L) {
+            return CasPutOutcome.SUCCESS;
+        }
+        return CasPutOutcome.VERSION_CONFLICT;
+    }
+
+    @Override
+    public boolean endWrite(byte[] writeMarkerKey,
+                            String ownerId,
+                            long nowMillis,
+                            long writeMarkerTimeoutMillis,
+                            long writeMarkerKeyTtlMillis) {
+        Object result = redisService.eval(END_WRITE_SCRIPT, RedisScriptOutput.INTEGER,
+                new byte[][]{writeMarkerKey},
+                ownerId.getBytes(StandardCharsets.UTF_8),
+                toBytes(nowMillis),
+                toBytes(writeMarkerTimeoutMillis),
+                toBytes(writeMarkerKeyTtlMillis));
+        return parseLong(result) == 1L;
+    }
+
+    @Override
+    public boolean deleteAndEndWrite(byte[] cacheKey,
+                                     byte[] writeMarkerKey,
+                                     String ownerId,
+                                     long nowMillis,
+                                     long writeMarkerTimeoutMillis,
+                                     long writeMarkerKeyTtlMillis) {
+        Object result = redisService.eval(DELETE_AND_END_WRITE_SCRIPT, RedisScriptOutput.INTEGER,
+                new byte[][]{cacheKey, writeMarkerKey},
+                ownerId.getBytes(StandardCharsets.UTF_8),
+                toBytes(nowMillis),
+                toBytes(writeMarkerTimeoutMillis),
+                toBytes(writeMarkerKeyTtlMillis));
+        return parseLong(result) == 1L;
+    }
+
+    @Override
+    public boolean invalidate(byte[] cacheKey,
+                              byte[] versionKey,
+                              byte[] writeMarkerKey,
+                              long versionTtlMillis,
+                              long nowMillis,
+                              long writeMarkerTimeoutMillis,
+                              long writeMarkerKeyTtlMillis) {
+        Object result = redisService.eval(INVALIDATE_SCRIPT, RedisScriptOutput.INTEGER,
+                new byte[][]{cacheKey, versionKey, writeMarkerKey},
+                toBytes(versionTtlMillis),
+                toBytes(nowMillis),
+                toBytes(writeMarkerTimeoutMillis),
+                toBytes(writeMarkerKeyTtlMillis));
+        return parseLong(result) == 1L;
+    }
+
+    @Override
+    public boolean putIfAbsent(byte[] cacheKey, byte[] value, long cacheTtlMillis) {
+        return redisService.setNxPx(cacheKey, value, cacheTtlMillis);
+    }
+
+    private static byte[] toBytes(long value) {
+        return Long.toString(value).getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static long parseLong(Object value) {
+        if (value instanceof Number) {
+            return ((Number) value).longValue();
+        }
+        if (value instanceof byte[]) {
+            return Long.parseLong(new String((byte[]) value, StandardCharsets.UTF_8));
+        }
+        return Long.parseLong(String.valueOf(value));
+    }
+}

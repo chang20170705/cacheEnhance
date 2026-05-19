@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.qingteng.cacheenhance</groupId>
+        <artifactId>JetCacheEnhancerProject</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+        <relativePath>../JetCacheEnhancerProject/pom.xml</relativePath>
+    </parent>
+
+    <artifactId>jetcache-redis-consistency-enhancer</artifactId>
+    <packaging>jar</packaging>
+
+    <name>jetcache-redis-consistency-enhancer</name>
+    <description>Redis version/CAS based write-after consistency enhancer for JetCache remote caches.</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.qingteng.cacheenhance</groupId>
+            <artifactId>jetcache-enhancer-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.qingteng.cacheenhance</groupId>
+            <artifactId>jetcache-enhancer-redis-common</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.alicp.jetcache</groupId>
+            <artifactId>jetcache-redis-lettuce</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.alicp.jetcache</groupId>
+            <artifactId>jetcache-anno</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.alicp.jetcache</groupId>
+            <artifactId>jetcache-autoconfigure</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-tx</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

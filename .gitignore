@@ -1,0 +1,14 @@
+.DS_Store
+.idea/
+.codex/
+*.iml
+
+target/
+**/target/
+
+*.log
+.mvn/timing.properties
+
+.env
+.env.*
+!.env.example

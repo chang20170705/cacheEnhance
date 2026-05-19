@@ -1,0 +1,108 @@
+package com.qingteng.cacheenhance.jetcache.consistency.autoconfigure;
+
+import com.alicp.jetcache.CacheManager;
+import com.alicp.jetcache.anno.aop.CachePointcut;
+import com.alicp.jetcache.anno.method.CacheInvokeConfig;
+import com.alicp.jetcache.anno.method.CacheInvokeContext;
+import com.alicp.jetcache.anno.support.ConfigMap;
+import com.alicp.jetcache.anno.support.ConfigProvider;
+import com.alicp.jetcache.anno.support.GlobalCacheConfig;
+import com.qingteng.cacheenhance.jetcache.consistency.core.ConsistencyCacheOperationService;
+import org.aopalliance.intercept.MethodInterceptor;
+import org.aopalliance.intercept.MethodInvocation;
+import org.springframework.beans.factory.BeanFactory;
+
+import java.lang.reflect.Method;
+
+public class ConsistencyJetCacheMethodInterceptor implements MethodInterceptor {
+
+    private final MethodInterceptor delegate;
+    private final BeanFactory beanFactory;
+
+    private ConfigMap cacheConfigMap;
+    private ConfigProvider configProvider;
+    private GlobalCacheConfig globalCacheConfig;
+    private CacheManager cacheManager;
+
+    public ConsistencyJetCacheMethodInterceptor(MethodInterceptor delegate, BeanFactory beanFactory) {
+        this.delegate = delegate;
+        this.beanFactory = beanFactory;
+    }
+
+    /**
+     * Wraps JetCache method advice only for {@code @CacheUpdate}.
+     *
+     * <p>The wrapper opens write scopes before the original JetCache advice invokes the business
+     * method, so later JetCache final PUT can consume the same version/owner context.</p>
+     */
+    @Override
+    public Object invoke(MethodInvocation invocation) throws Throwable {
+        CacheInvokeContext context = createUpdateContext(invocation);
+        if (context == null) {
+            return delegate.invoke(invocation);
+        }
+        ConsistencyCacheOperationService.UpdateInvocation updateInvocation =
+                ConsistencyCacheOperationService.beginCacheUpdate(context);
+        try {
+            return delegate.invoke(invocation);
+        } finally {
+            ConsistencyCacheOperationService.endCacheUpdate(updateInvocation);
+        }
+    }
+
+    private CacheInvokeContext createUpdateContext(MethodInvocation invocation) {
+        if (!methodCacheEnabled()) {
+            return null;
+        }
+        Method method = invocation.getMethod();
+        Object target = invocation.getThis();
+        if (target == null) {
+            return null;
+        }
+        CacheInvokeConfig config = cacheConfigMap().getByMethodInfo(CachePointcut.getKey(method, target.getClass()));
+        if (config == null || config == CacheInvokeConfig.getNoCacheInvokeConfigInstance()
+                || config.getUpdateAnnoConfig() == null) {
+            return null;
+        }
+        CacheInvokeContext context = configProvider().newContext(cacheManager()).createCacheInvokeContext(cacheConfigMap());
+        context.setTargetObject(target);
+        context.setMethod(method);
+        context.setArgs(invocation.getArguments());
+        context.setCacheInvokeConfig(config);
+        context.setHiddenPackages(globalCacheConfig().getHiddenPackages());
+        return context;
+    }
+
+    private boolean methodCacheEnabled() {
+        GlobalCacheConfig config = globalCacheConfig();
+        return config != null && config.isEnableMethodCache();
+    }
+
+    private ConfigMap cacheConfigMap() {
+        if (cacheConfigMap == null) {
+            cacheConfigMap = beanFactory.getBean(ConfigMap.class);
+        }
+        return cacheConfigMap;
+    }
+
+    private ConfigProvider configProvider() {
+        if (configProvider == null) {
+            configProvider = beanFactory.getBean(ConfigProvider.class);
+        }
+        return configProvider;
+    }
+
+    private GlobalCacheConfig globalCacheConfig() {
+        if (globalCacheConfig == null) {
+            globalCacheConfig = configProvider().getGlobalCacheConfig();
+        }
+        return globalCacheConfig;
+    }
+
+    private CacheManager cacheManager() {
+        if (cacheManager == null) {
+            cacheManager = beanFactory.getBean(CacheManager.class);
+        }
+        return cacheManager;
+    }
+}
