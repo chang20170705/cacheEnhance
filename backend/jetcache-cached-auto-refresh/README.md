@@ -28,8 +28,27 @@ jetcache:
 
 spring:
   redis:
-    url: redis://:password@127.0.0.1:6379/0
+    host: 127.0.0.1
+    port: 6379
+    password: password
+    database: 0
 ```
+
+Redis Cluster 示例：
+
+```yaml
+spring:
+  redis:
+    password: password
+    cluster:
+      nodes:
+        - 127.0.0.1:6379
+        - 127.0.0.1:6380
+        - 127.0.0.1:6381
+      max-redirects: 3
+```
+
+本模块不自行解析 Redis 地址，而是使用业务项目中 Spring Data Redis 已创建的 `RedisConnectionFactory`。因此 standalone、sentinel、cluster 都可以支持，前提是业务项目按 Spring Data Redis 规范完成配置。Spring Boot 3.x 项目请使用对应的 `spring.data.redis.*` 配置前缀。
 
 ## 使用示例
 
