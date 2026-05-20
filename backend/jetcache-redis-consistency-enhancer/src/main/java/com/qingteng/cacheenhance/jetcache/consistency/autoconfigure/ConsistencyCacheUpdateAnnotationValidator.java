@@ -11,6 +11,8 @@ import org.springframework.util.ClassUtils;
 import org.springframework.util.ReflectionUtils;
 
 import java.lang.reflect.Method;
+import java.util.HashSet;
+import java.util.Set;
 
 public class ConsistencyCacheUpdateAnnotationValidator implements SmartInitializingSingleton, ApplicationContextAware {
 
@@ -29,8 +31,19 @@ public class ConsistencyCacheUpdateAnnotationValidator implements SmartInitializ
             if (beanType == null) {
                 continue;
             }
-            validateClass(ClassUtils.getUserClass(beanType));
+            validateClassAndInterfaces(ClassUtils.getUserClass(beanType), new HashSet<>());
         }
+    }
+
+    private void validateClassAndInterfaces(Class<?> beanType, Set<Class<?>> visited) {
+        if (beanType == null || beanType == Object.class || !visited.add(beanType)) {
+            return;
+        }
+        validateClass(beanType);
+        for (Class<?> interfaceType : beanType.getInterfaces()) {
+            validateClassAndInterfaces(interfaceType, visited);
+        }
+        validateClassAndInterfaces(beanType.getSuperclass(), visited);
     }
 
     private void validateClass(Class<?> beanType) {

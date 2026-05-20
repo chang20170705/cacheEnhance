@@ -9,6 +9,8 @@ import com.alicp.jetcache.anno.CacheConsts;
 import com.alicp.jetcache.anno.CacheType;
 import com.alicp.jetcache.template.CacheBuilderTemplate;
 import com.alicp.jetcache.template.QuickConfig;
+import com.qingteng.cacheenhance.jetcache.consistency.redis.CasPutMode;
+import com.qingteng.cacheenhance.jetcache.consistency.redis.CasPutOutcome;
 import com.qingteng.cacheenhance.jetcache.consistency.support.InMemoryConsistencyRedisExecutor;
 import com.qingteng.cacheenhance.jetcache.consistency.support.JavaSerialization;
 import org.junit.jupiter.api.DisplayName;
@@ -22,6 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ConsistencyCacheManagerTest {
@@ -108,6 +111,31 @@ class ConsistencyCacheManagerTest {
         cache.close();
     }
 
+    @Test
+    @DisplayName("场景：原生 @CacheRefresh 刷新 PUT 失败；方式：让 WRITE_UPDATE CAS 返回失败，校验 refresh timestamp 不会被推进")
+    void consistencyRefreshDoesNotAdvanceTimestampWhenPutFails() throws Exception {
+        FailWriteUpdateExecutor executor = new FailWriteUpdateExecutor();
+        ConsistencyCacheManager manager = newManager(executor);
+        AtomicReference<String> source = new AtomicReference<>("v1");
+
+        Cache<String, String> cache = manager.getOrCreateCache(QuickConfig
+                .newBuilder(CacheConsts.DEFAULT_AREA, "refreshPutFailure")
+                .cacheType(CacheType.REMOTE)
+                .refreshPolicy(RefreshPolicy.newPolicy(40, TimeUnit.MILLISECONDS)
+                        .refreshLockTimeout(500, TimeUnit.MILLISECONDS)
+                        .stopRefreshAfterLastAccess(1, TimeUnit.SECONDS))
+                .build());
+
+        assertEquals("v1", cache.computeIfAbsent("u1", key -> source.get()));
+        source.set("v2");
+
+        ConsistentRedisCache<String, String> consistentCache = unwrapConsistentCache(cache);
+        byte[] timestampKey = concat(consistentCache.cacheKey("u1"), RefreshCache.TIMESTAMP_KEY_SUFFIX);
+        assertEventually(() -> executor.count("casPut:WRITE_UPDATE") > 0);
+        assertNull(executor.get(timestampKey));
+        cache.close();
+    }
+
     private ConsistencyCacheManager newManager(InMemoryConsistencyRedisExecutor executor) {
         ConsistencyCacheManager manager = new ConsistencyCacheManager(java.util.Arrays.asList(
                 new ConsistencyRefreshCacheConverter(),
@@ -127,6 +155,21 @@ class ConsistencyCacheManagerTest {
         builder.getConfig().setValueDecoder(bytes -> JavaSerialization.deserialize((byte[]) bytes));
         builder.buildFunc(config -> new ConsistentRedisCache<>((ConsistencyRedisCacheConfig<?, ?>) config, executor));
         return builder;
+    }
+
+    @SuppressWarnings("unchecked")
+    private ConsistentRedisCache<String, String> unwrapConsistentCache(Cache<String, String> cache) {
+        Cache<String, String> current = cache;
+        while (current instanceof ProxyCache) {
+            current = ((ProxyCache<String, String>) current).getTargetCache();
+        }
+        return (ConsistentRedisCache<String, String>) current;
+    }
+
+    private static byte[] concat(byte[] first, byte[] second) {
+        byte[] combined = java.util.Arrays.copyOf(first, first.length + second.length);
+        System.arraycopy(second, 0, combined, first.length, second.length);
+        return combined;
     }
 
     private void assertEventually(Condition condition) throws Exception {
@@ -170,6 +213,29 @@ class ConsistencyCacheManagerTest {
             }
             return super.invalidate(cacheKey, versionKey, writeMarkerKey, versionTtlMillis, nowMillis,
                     writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis);
+        }
+    }
+
+    private static class FailWriteUpdateExecutor extends InMemoryConsistencyRedisExecutor {
+        @Override
+        public CasPutOutcome casPut(byte[] cacheKey,
+                                    byte[] versionKey,
+                                    byte[] writeMarkerKey,
+                                    long expectedVersion,
+                                    String ownerId,
+                                    byte[] value,
+                                    long cacheTtlMillis,
+                                    long versionTtlMillis,
+                                    long nowMillis,
+                                    long writeMarkerTimeoutMillis,
+                                    long writeMarkerKeyTtlMillis,
+                                    CasPutMode mode) {
+            if (mode == CasPutMode.WRITE_UPDATE) {
+                return super.casPut(cacheKey, versionKey, writeMarkerKey, -1L, ownerId, value, cacheTtlMillis,
+                        versionTtlMillis, nowMillis, writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis, mode);
+            }
+            return super.casPut(cacheKey, versionKey, writeMarkerKey, expectedVersion, ownerId, value, cacheTtlMillis,
+                    versionTtlMillis, nowMillis, writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis, mode);
         }
     }
 }

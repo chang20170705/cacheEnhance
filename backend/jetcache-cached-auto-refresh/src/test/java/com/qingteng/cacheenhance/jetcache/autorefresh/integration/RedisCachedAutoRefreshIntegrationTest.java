@@ -11,6 +11,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Lazy;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -47,6 +48,7 @@ class RedisCachedAutoRefreshIntegrationTest {
     private static final String RUN_ID = UUID.randomUUID().toString();
     private static final String VALID_ID = "auto-valid-" + RUN_ID;
     private static final String FILTERED_ID = "skip";
+    private static final AtomicInteger LAZY_UNRELATED_CREATED = new AtomicInteger();
 
     @Autowired
     private CachedAutoRefreshManager autoRefreshManager;
@@ -61,6 +63,12 @@ class RedisCachedAutoRefreshIntegrationTest {
 
         assertFalse(definitions.isEmpty());
         assertEquals(1, definitions.get(0).getEntries().size());
+    }
+
+    @Test
+    @DisplayName("场景：自动刷新扫描器遇到无注解 lazy bean；方式：启动上下文后校验扫描过程不会提前实例化无关 lazy bean")
+    void scannerDoesNotInstantiateUnannotatedLazyBeans() {
+        assertEquals(0, LAZY_UNRELATED_CREATED.get());
     }
 
     @Test
@@ -90,6 +98,16 @@ class RedisCachedAutoRefreshIntegrationTest {
         AutoRefreshArgs autoRefreshArgs() {
             return new AutoRefreshArgs();
         }
+
+        @Bean
+        @Lazy
+        LazyUnrelatedBean lazyUnrelatedBean() {
+            LAZY_UNRELATED_CREATED.incrementAndGet();
+            return new LazyUnrelatedBean();
+        }
+    }
+
+    static class LazyUnrelatedBean {
     }
 
     static class AutoRefreshArgs {

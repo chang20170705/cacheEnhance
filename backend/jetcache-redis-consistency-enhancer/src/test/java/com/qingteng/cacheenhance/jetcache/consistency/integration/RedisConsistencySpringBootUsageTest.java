@@ -23,10 +23,12 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
@@ -232,6 +234,42 @@ class RedisConsistencySpringBootUsageTest {
         assertTrue(userService.loadCount(id) >= 2);
     }
 
+    @Test
+    @DisplayName("场景：JDK proxy + 接口方法声明 @CacheUpdate；方式：阻塞业务方法并读取真实 Redis，校验进入 origin 前已登记 version/writeMarker")
+    void jdkProxyInterfaceCacheUpdateMarksWriteBeforeBusinessMethod() throws Exception {
+        String[] properties = Arrays.copyOf(integrationProperties(), integrationProperties().length + 1);
+        properties[properties.length - 1] = "spring.aop.proxy-target-class=false";
+        ConfigurableApplicationContext context = new SpringApplicationBuilder(JdkProxyApplication.class)
+                .properties(properties)
+                .run();
+        try {
+            JdkProxyUserApi api = context.getBean(JdkProxyUserApi.class);
+            CacheManager localCacheManager = context.getBean(CacheManager.class);
+            String id = key("jdk-proxy");
+            api.reset(id, "old");
+            assertEquals("old", api.getUser(id));
+            ConsistentRedisCache<String, String> cache = unwrapConsistentCache(
+                    localCacheManager.getCache("default", "jdk-user:"));
+
+            api.prepareBlockedUpdate();
+            AtomicReference<String> updateResult = new AtomicReference<>();
+            Thread updateThread = new Thread(() -> updateResult.set(api.updateBlocking(id, "new")));
+            updateThread.start();
+
+            assertTrue(api.awaitUpdateEntered());
+            assertRedisZcardAtLeast(cache.writeMarkerKey(id), 1L);
+            assertNotNull(redisGet(cache.versionKey(id)));
+
+            api.releaseUpdate();
+            updateThread.join(3_000);
+
+            assertEquals("new", updateResult.get());
+            assertRedisZcardEquals(cache.writeMarkerKey(id), 0L);
+        } finally {
+            context.close();
+        }
+    }
+
     @SpringBootApplication
     @EnableMethodCache(basePackages = "com.qingteng.cacheenhance.jetcache.consistency.integration", order = 0)
     @EnableTransactionManagement(order = 100)
@@ -423,6 +461,90 @@ class RedisConsistencySpringBootUsageTest {
         }
     }
 
+    @Configuration
+    @EnableAutoConfiguration
+    @EnableMethodCache(basePackages = "com.qingteng.cacheenhance.jetcache.consistency.integration", order = 0)
+    static class JdkProxyApplication {
+
+        @Bean
+        JdkProxyUserApi jdkProxyUserApi() {
+            return new JdkProxyUserService();
+        }
+    }
+
+    interface JdkProxyUserApi {
+
+        void reset(String id, String value);
+
+        void prepareBlockedUpdate();
+
+        boolean awaitUpdateEntered() throws InterruptedException;
+
+        void releaseUpdate();
+
+        String getUser(String id);
+
+        String updateBlocking(String id, String value);
+    }
+
+    static class JdkProxyUserService implements JdkProxyUserApi {
+
+        private final Map<String, String> db = new ConcurrentHashMap<>();
+        private volatile CountDownLatch updateEntered;
+        private volatile CountDownLatch updateMayContinue;
+
+        @Override
+        public void reset(String id, String value) {
+            db.put(id, value);
+        }
+
+        @Override
+        public void prepareBlockedUpdate() {
+            updateEntered = new CountDownLatch(1);
+            updateMayContinue = new CountDownLatch(1);
+        }
+
+        @Override
+        public boolean awaitUpdateEntered() throws InterruptedException {
+            return updateEntered.await(3, TimeUnit.SECONDS);
+        }
+
+        @Override
+        public void releaseUpdate() {
+            updateMayContinue.countDown();
+        }
+
+        @Override
+        @Cached(name = "jdk-user:", key = "#id", expire = 60)
+        public String getUser(String id) {
+            return db.get(id);
+        }
+
+        @Override
+        @CacheUpdate(name = "jdk-user:", key = "#id", value = "#result")
+        public String updateBlocking(String id, String value) {
+            CountDownLatch entered = updateEntered;
+            CountDownLatch mayContinue = updateMayContinue;
+            if (entered != null && mayContinue != null) {
+                entered.countDown();
+                await(mayContinue);
+            }
+            db.put(id, value);
+            return value;
+        }
+
+        private void await(CountDownLatch latch) {
+            try {
+                if (!latch.await(3, TimeUnit.SECONDS)) {
+                    throw new AssertionError("timeout waiting for latch");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        }
+    }
+
     static class RecordingTransactionManager extends AbstractPlatformTransactionManager {
 
         @Override
@@ -506,7 +628,7 @@ class RedisConsistencySpringBootUsageTest {
     }
 
     @SuppressWarnings("unchecked")
-    private ConsistentRedisCache<String, String> unwrapConsistentCache(Cache<String, String> cache) {
+    private static ConsistentRedisCache<String, String> unwrapConsistentCache(Cache<String, String> cache) {
         while (cache instanceof ProxyCache) {
             cache = ((ProxyCache<String, String>) cache).getTargetCache();
         }

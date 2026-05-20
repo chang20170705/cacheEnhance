@@ -138,10 +138,10 @@ public class ConsistencyRefreshCache<K, V> extends RefreshCache<K, V> {
          * <p>PUT normally clears the Redis write owner itself. The finally block is only the
          * defensive exit for loader failures, veto/null branches, or unexpected cache failures.</p>
          */
-        private void load() throws Throwable {
+        private boolean load() throws Throwable {
             CacheLoader<K, V> currentLoader = loader == null ? config.getLoader() : loader;
             if (currentLoader == null) {
-                return;
+                return false;
             }
             currentLoader = CacheUtil.createProxyLoader(cache, currentLoader, eventConsumer);
             ConsistentRedisCache<K, V> consistentCache = consistentRedisCache();
@@ -152,11 +152,17 @@ public class ConsistencyRefreshCache<K, V> extends RefreshCache<K, V> {
                 V value = currentLoader.load(key);
                 if (needUpdate(value, currentLoader)) {
                     putAttempted = true;
-                    cache.PUT(key, value).isSuccess();
+                    CacheResult result = cache.PUT(key, value);
+                    if (!result.isSuccess()) {
+                        logger.warn("consistency refresh put failed, key={}, result={}", key, result);
+                        return false;
+                    }
+                    return true;
                 }
                 if (!putAttempted) {
                     removeWithRetry();
                 }
+                return true;
             } finally {
                 if (context != null) {
                     try {
@@ -217,8 +223,9 @@ public class ConsistencyRefreshCache<K, V> extends RefreshCache<K, V> {
 
             Runnable refreshAction = () -> {
                 try {
-                    load();
-                    concreteCache.put(timestampKey, String.valueOf(System.currentTimeMillis()));
+                    if (load()) {
+                        concreteCache.put(timestampKey, String.valueOf(System.currentTimeMillis()));
+                    }
                 } catch (Throwable e) {
                     throw new CacheException("refresh error", e);
                 }

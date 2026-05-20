@@ -298,9 +298,9 @@ public class ConsistencyCacheOperationService<K, V> {
                 return plan.result;
             }
 
-            byte[] encoded = config.getValueEncoder().apply(holder(value, cacheTtlMillis));
             CasPutOutcome outcome;
             try {
+                byte[] encoded = config.getValueEncoder().apply(holder(value, cacheTtlMillis));
                 outcome = redisExecutor.casPut(cacheKey, versionKey, writeMarkerKey, plan.expectedVersion,
                         plan.ownerId, encoded, cacheTtlMillis, versionTtlMillis, nowMillis(),
                         writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis(), plan.mode);

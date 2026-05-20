@@ -10,6 +10,7 @@ import com.alicp.jetcache.anno.support.GlobalCacheConfig;
 import com.qingteng.cacheenhance.jetcache.consistency.core.ConsistencyCacheOperationService;
 import org.aopalliance.intercept.MethodInterceptor;
 import org.aopalliance.intercept.MethodInvocation;
+import org.springframework.aop.support.AopUtils;
 import org.springframework.beans.factory.BeanFactory;
 
 import java.lang.reflect.Method;
@@ -59,18 +60,36 @@ public class ConsistencyJetCacheMethodInterceptor implements MethodInterceptor {
         if (target == null) {
             return null;
         }
-        CacheInvokeConfig config = cacheConfigMap().getByMethodInfo(CachePointcut.getKey(method, target.getClass()));
+        Method specificMethod = AopUtils.getMostSpecificMethod(method, target.getClass());
+        Method configMethod = specificMethod;
+        CacheInvokeConfig config = findConfig(configMethod, target.getClass());
+        if (config == null && specificMethod != method) {
+            configMethod = method;
+            config = findConfig(configMethod, target.getClass());
+        }
         if (config == null || config == CacheInvokeConfig.getNoCacheInvokeConfigInstance()
                 || config.getUpdateAnnoConfig() == null) {
             return null;
         }
         CacheInvokeContext context = configProvider().newContext(cacheManager()).createCacheInvokeContext(cacheConfigMap());
         context.setTargetObject(target);
-        context.setMethod(method);
+        context.setMethod(configMethod);
         context.setArgs(invocation.getArguments());
         context.setCacheInvokeConfig(config);
         context.setHiddenPackages(globalCacheConfig().getHiddenPackages());
         return context;
+    }
+
+    private CacheInvokeConfig findConfig(Method method, Class<?> targetClass) {
+        CacheInvokeConfig config = cacheConfigMap().getByMethodInfo(CachePointcut.getKey(method, targetClass));
+        if (config != null) {
+            return config;
+        }
+        Class<?> declaringClass = method.getDeclaringClass();
+        if (declaringClass != targetClass) {
+            return cacheConfigMap().getByMethodInfo(CachePointcut.getKey(method, declaringClass));
+        }
+        return null;
     }
 
     private boolean methodCacheEnabled() {

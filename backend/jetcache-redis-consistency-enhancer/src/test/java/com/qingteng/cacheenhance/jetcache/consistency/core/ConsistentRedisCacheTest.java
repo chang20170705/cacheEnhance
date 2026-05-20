@@ -3,6 +3,7 @@ package com.qingteng.cacheenhance.jetcache.consistency.core;
 import com.alicp.jetcache.Cache;
 import com.alicp.jetcache.CacheGetResult;
 import com.alicp.jetcache.CacheLoader;
+import com.alicp.jetcache.CacheResult;
 import com.qingteng.cacheenhance.jetcache.consistency.context.ConsistencyCacheContext;
 import com.qingteng.cacheenhance.jetcache.consistency.context.VersionContext;
 import com.qingteng.cacheenhance.jetcache.consistency.support.InMemoryConsistencyRedisExecutor;
@@ -56,6 +57,23 @@ class ConsistentRedisCacheTest {
         assertEquals(1, executor.count("incrVersion"));
         assertEquals(1, executor.count("casPut:DIRECT_PUT"));
         assertEquals("direct", cache.get("user:1"));
+    }
+
+    @Test
+    @DisplayName("场景：无 ThreadLocal 的直接 put 在 value 编码阶段失败；方式：让 encoder 抛异常，校验 P1 已创建的 writeMarker 被补偿清理")
+    void directPutEncodingFailureCleansWriteMarker() {
+        InMemoryConsistencyRedisExecutor executor = new InMemoryConsistencyRedisExecutor();
+        ConsistentRedisCache<String, String> cache = TestCacheFactory.newCache(executor,
+                config -> config.setValueEncoder(value -> {
+                    throw new IllegalStateException("encode failed");
+                }));
+
+        CacheResult result = cache.PUT("user:1", "direct");
+
+        assertFalse(result.isSuccess());
+        assertEquals(1, executor.count("beginWrite"));
+        assertEquals(1, executor.count("endWrite"));
+        assertEquals(0, executor.markerCount(cache.writeMarkerKey("user:1")));
     }
 
     @Test

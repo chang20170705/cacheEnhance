@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class VersionKeyGeneratorTest {
@@ -41,6 +42,15 @@ class VersionKeyGeneratorTest {
         byte[] cacheKey = bytes("user:{1");
 
         assertEquals("__jc_ver__:{user:{1}", text(VersionKeyGenerator.versionKey(cacheKey, "__jc_ver__:")));
+    }
+
+    @Test
+    @DisplayName("场景：cacheKey 是非 UTF-8 二进制字节；方式：生成派生 key 后按字节校验原始 cacheKey 未被字符串转码破坏")
+    void preservesBinaryCacheKeyBytes() {
+        byte[] cacheKey = new byte[]{(byte) 0xFF, 'u', ':', 1};
+
+        assertArrayEquals(new byte[]{'p', ':', '{', (byte) 0xFF, 'u', ':', 1, '}'},
+                VersionKeyGenerator.versionKey(cacheKey, "p:"));
     }
 
     private static byte[] bytes(String value) {

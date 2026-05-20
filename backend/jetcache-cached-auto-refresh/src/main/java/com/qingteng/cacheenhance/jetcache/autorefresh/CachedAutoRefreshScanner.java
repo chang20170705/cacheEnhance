@@ -25,15 +25,19 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationContextAware;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.expression.BeanFactoryResolver;
+import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.expression.Expression;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
 import org.springframework.expression.spel.support.StandardEvaluationContext;
+import org.springframework.util.ClassUtils;
 import org.springframework.util.ReflectionUtils;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 public class CachedAutoRefreshScanner implements SmartInitializingSingleton, ApplicationContextAware {
@@ -72,16 +76,26 @@ public class CachedAutoRefreshScanner implements SmartInitializingSingleton, App
     public void reload() {
         List<AutoRefreshTaskDefinition> definitions = new ArrayList<>();
         for (String beanName : applicationContext.getBeanDefinitionNames()) {
+            Class<?> beanType = applicationContext.getType(beanName);
+            if (beanType == null) {
+                continue;
+            }
+            Set<Method> methods = findAutoRefreshMethods(ClassUtils.getUserClass(beanType));
+            if (methods.isEmpty()) {
+                continue;
+            }
             Object bean;
             try {
                 bean = applicationContext.getBean(beanName);
             } catch (Exception e) {
+                logger.warn("cached auto refresh task scan skipped, bean={}, reason=bean create failed: {}",
+                        beanName, e.toString());
                 continue;
             }
             Class<?> targetClass = AopUtils.getTargetClass(bean);
-            ReflectionUtils.doWithMethods(targetClass,
-                    method -> addDefinitionIfNecessary(definitions, beanName, bean, method),
-                    method -> method.isAnnotationPresent(CachedAutoRefresh.class));
+            for (Method method : methods) {
+                addDefinitionIfNecessary(definitions, beanName, bean, targetClass, method);
+            }
         }
         manager.registerTasks(definitions);
     }
@@ -96,9 +110,11 @@ public class CachedAutoRefreshScanner implements SmartInitializingSingleton, App
     private void addDefinitionIfNecessary(List<AutoRefreshTaskDefinition> definitions,
                                           String beanName,
                                           Object proxyBean,
-                                          Method targetMethod) {
-        CachedAutoRefresh autoRefresh = targetMethod.getAnnotation(CachedAutoRefresh.class);
-        Cached cached = targetMethod.getAnnotation(Cached.class);
+                                          Class<?> targetClass,
+                                          Method scannedMethod) {
+        Method targetMethod = AopUtils.getMostSpecificMethod(scannedMethod, targetClass);
+        CachedAutoRefresh autoRefresh = findMergedAnnotation(targetMethod, scannedMethod, CachedAutoRefresh.class);
+        Cached cached = findMergedAnnotation(targetMethod, scannedMethod, Cached.class);
         if (cached == null) {
             logger.warn("cached auto refresh task create failed, bean={}, method={}, reason=@Cached missing",
                     beanName, targetMethod);
@@ -109,10 +125,12 @@ public class CachedAutoRefreshScanner implements SmartInitializingSingleton, App
                     beanName, targetMethod);
             return;
         }
+        Method configMethod = AnnotatedElementUtils.findMergedAnnotation(targetMethod, Cached.class) == null
+                ? scannedMethod : targetMethod;
         CacheInvokeConfig invokeConfig = new CacheInvokeConfig();
-        if (!CacheConfigUtil.parse(invokeConfig, targetMethod) || invokeConfig.getCachedAnnoConfig() == null) {
+        if (!CacheConfigUtil.parse(invokeConfig, configMethod) || invokeConfig.getCachedAnnoConfig() == null) {
             logger.warn("cached auto refresh task create failed, bean={}, method={}, reason=JetCache cached config parse failed",
-                    beanName, targetMethod);
+                    beanName, configMethod);
             return;
         }
         CachedAnnoConfig cachedConfig = invokeConfig.getCachedAnnoConfig();
@@ -132,64 +150,64 @@ public class CachedAutoRefreshScanner implements SmartInitializingSingleton, App
 
         List<List<Object>> argLists;
         try {
-            argLists = resolveArgLists(autoRefresh.args(), beanName, targetMethod);
+            argLists = resolveArgLists(autoRefresh.args(), beanName, configMethod);
         } catch (Exception e) {
             logger.warn("cached auto refresh task create failed, bean={}, method={}, reason=args expression failed: {}",
-                    beanName, targetMethod, e.toString(), e);
+                    beanName, configMethod, e.toString(), e);
             return;
         }
         ConfigMap configMap = new ConfigMap();
-        configMap.putByMethodInfo(ClassUtil.getMethodSig(targetMethod), invokeConfig);
+        configMap.putByMethodInfo(ClassUtil.getMethodSig(configMethod), invokeConfig);
         CacheContext cacheContext = springConfigProvider.newContext(cacheManager);
         CacheInvokeContext sampleContext = cacheContext.createCacheInvokeContext(configMap);
-        sampleContext.setMethod(targetMethod);
+        sampleContext.setMethod(configMethod);
         sampleContext.setTargetObject(proxyBean);
-        sampleContext.setArgs(new Object[targetMethod.getParameterCount()]);
+        sampleContext.setArgs(new Object[configMethod.getParameterCount()]);
         sampleContext.setCacheInvokeConfig(invokeConfig);
         Cache cache = sampleContext.getCacheFunction().apply(sampleContext, cachedConfig);
         if (cache == null) {
             logger.warn("cached auto refresh task create failed, bean={}, method={}, reason=cache create failed",
-                    beanName, targetMethod);
+                    beanName, configMethod);
             return;
         }
 
         List<AutoRefreshTaskEntry> entries = new ArrayList<>();
         int rejected = 0;
         for (List<Object> argList : argLists) {
-            if (argList == null || argList.size() != targetMethod.getParameterCount()) {
+            if (argList == null || argList.size() != configMethod.getParameterCount()) {
                 rejected++;
                 logger.warn("cached auto refresh args rejected, bean={}, method={}, reason=argument count mismatch, args={}",
-                        beanName, targetMethod, argList);
+                        beanName, configMethod, argList);
                 continue;
             }
             Object[] args = argList.toArray(new Object[0]);
             CacheInvokeContext context = cacheContext.createCacheInvokeContext(configMap);
-            context.setMethod(targetMethod);
+            context.setMethod(configMethod);
             context.setTargetObject(proxyBean);
             context.setArgs(args);
             context.setCacheInvokeConfig(invokeConfig);
             if (!evalCondition(context, cachedConfig)) {
                 rejected++;
                 logger.warn("cached auto refresh args rejected, bean={}, method={}, reason=condition false, args={}",
-                        beanName, targetMethod, argList);
+                        beanName, configMethod, argList);
                 continue;
             }
             Object cacheKey = evalKey(context, cachedConfig);
             if (cacheKey == null) {
                 rejected++;
                 logger.warn("cached auto refresh args rejected, bean={}, method={}, reason=key eval failed, args={}",
-                        beanName, targetMethod, argList);
+                        beanName, configMethod, argList);
                 continue;
             }
             entries.add(new AutoRefreshTaskEntry(args, cacheKey));
         }
         if (entries.isEmpty()) {
             logger.warn("cached auto refresh task create failed, bean={}, method={}, reason=no valid args, rejected={}",
-                    beanName, targetMethod, rejected);
+                    beanName, configMethod, rejected);
             return;
         }
-        Method invocationMethod = AopUtils.selectInvocableMethod(targetMethod, proxyBean.getClass());
-        String taskId = beanName + "#" + ClassUtil.getMethodSig(targetMethod);
+        Method invocationMethod = AopUtils.selectInvocableMethod(configMethod, proxyBean.getClass());
+        String taskId = beanName + "#" + ClassUtil.getMethodSig(configMethod);
         AutoRefreshTaskDefinition definition = new AutoRefreshTaskDefinition(
                 taskId,
                 beanName,
@@ -203,8 +221,33 @@ public class CachedAutoRefreshScanner implements SmartInitializingSingleton, App
                 autoRefresh.spread());
         definitions.add(definition);
         logger.info("cached auto refresh task created, bean={}, method={}, cache={}/{}, validArgs={}, rejectedArgs={}, interval={}ms, initialDelay={}ms, spread={}, randomDelay={}ms",
-                beanName, targetMethod, cachedConfig.getArea(), cachedConfig.getName(), entries.size(), rejected,
+                beanName, configMethod, cachedConfig.getArea(), cachedConfig.getName(), entries.size(), rejected,
                 intervalMillis, definition.getInitialDelayMillis(), definition.isSpread(), definition.getRandomDelayMillis());
+    }
+
+    private Set<Method> findAutoRefreshMethods(Class<?> beanType) {
+        Set<Method> methods = new LinkedHashSet<>();
+        collectAutoRefreshMethods(beanType, methods, new LinkedHashSet<>());
+        return methods;
+    }
+
+    private void collectAutoRefreshMethods(Class<?> type, Set<Method> methods, Set<Class<?>> visited) {
+        if (type == null || type == Object.class || !visited.add(type)) {
+            return;
+        }
+        ReflectionUtils.doWithMethods(type, methods::add,
+                method -> AnnotatedElementUtils.hasAnnotation(method, CachedAutoRefresh.class));
+        for (Class<?> interfaceType : type.getInterfaces()) {
+            collectAutoRefreshMethods(interfaceType, methods, visited);
+        }
+        collectAutoRefreshMethods(type.getSuperclass(), methods, visited);
+    }
+
+    private <A extends java.lang.annotation.Annotation> A findMergedAnnotation(Method primary,
+                                                                              Method fallback,
+                                                                              Class<A> annotationType) {
+        A annotation = AnnotatedElementUtils.findMergedAnnotation(primary, annotationType);
+        return annotation != null ? annotation : AnnotatedElementUtils.findMergedAnnotation(fallback, annotationType);
     }
 
     @SuppressWarnings("unchecked")
