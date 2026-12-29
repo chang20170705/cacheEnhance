@@ -1,15 +1,18 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.autorefresh;
 
-import com.alicp.jetcache.Cache;
 import com.qingteng.cacheenhance.jetcache.redis.RedisLeaseService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -21,7 +24,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.UUID;
 
 public class CachedAutoRefreshManager implements DisposableBean {
 
@@ -36,9 +38,10 @@ public class CachedAutoRefreshManager implements DisposableBean {
     private final AtomicBoolean leader = new AtomicBoolean(false);
     private final String ownerToken = UUID.randomUUID().toString();
     private final List<ScheduledFuture<?>> refreshFutures = Collections.synchronizedList(new ArrayList<>());
-    private final Set<String> runningKeys = ConcurrentHashMap.newKeySet();
+    private final Set<RunningKey> runningKeys = ConcurrentHashMap.newKeySet();
     private final ThreadLocal<Boolean> refreshThread = ThreadLocal.withInitial(() -> false);
     private volatile List<AutoRefreshTaskDefinition> definitions = Collections.emptyList();
+    private Supplier<List<AutoRefreshTaskDefinition>> taskSource;
     private volatile ScheduledFuture<?> leadershipFuture;
     private volatile AutoRefreshLeadership leaderLock;
 
@@ -64,24 +67,32 @@ public class CachedAutoRefreshManager implements DisposableBean {
         return enabled.get();
     }
 
-    public void setEnabled(boolean enabled) {
+    public synchronized void setEnabled(boolean enabled) {
         boolean old = this.enabled.getAndSet(enabled);
         if (old && !enabled) {
             stopLeadership();
+        } else if (!old && enabled) {
+            startLeadership();
         }
     }
 
     public void registerTasks(List<AutoRefreshTaskDefinition> definitions) {
+        List<AutoRefreshTaskDefinition> fixed = new ArrayList<>(definitions);
+        registerTaskSource(fixed.isEmpty() ? null : () -> fixed);
+    }
+
+    synchronized void registerTaskSource(Supplier<List<AutoRefreshTaskDefinition>> source) {
         stopLeadership();
-        this.definitions = Collections.unmodifiableList(new ArrayList<>(definitions));
-        if (!enabled.get()) {
-            logger.info("cached auto refresh disabled, skip register tasks, count={}", definitions.size());
+        taskSource = source;
+        startLeadership();
+    }
+
+    private void startLeadership() {
+        if (!enabled.get() || taskSource == null) {
             return;
         }
-        if (definitions.isEmpty()) {
-            return;
-        }
-        electLeader();
+        // The first attempt can fail while Redis is starting. Always install the retry task.
+        electLeaderSafely();
         long interval = Math.max(1_000L, Math.min(
                 positive(properties.getLeaderRenewIntervalInMillis(), 30_000L),
                 positive(properties.getLeaderAcquireIntervalInMillis(), 10_000L)));
@@ -188,7 +199,7 @@ public class CachedAutoRefreshManager implements DisposableBean {
         if (!enabled.get()) {
             return;
         }
-        String runningKey = definition.getTaskId() + ':' + String.valueOf(entry.getCacheKey());
+        RunningKey runningKey = new RunningKey(definition.getTaskId(), entry.getCacheKey());
         if (!runningKeys.add(runningKey)) {
             logger.debug("cached auto refresh skip running key, taskId={}, cacheKey={}",
                     definition.getTaskId(), entry.getCacheKey());
@@ -205,7 +216,7 @@ public class CachedAutoRefreshManager implements DisposableBean {
         preAutoRefreshCache.refresh(definition, entry);
     }
 
-    private void electLeaderSafely() {
+    private synchronized void electLeaderSafely() {
         try {
             electLeader();
         } catch (Exception e) {
@@ -215,7 +226,7 @@ public class CachedAutoRefreshManager implements DisposableBean {
     }
 
     private void electLeader() {
-        if (!enabled.get() || definitions.isEmpty()) {
+        if (!enabled.get() || taskSource == null) {
             loseLeader();
             return;
         }
@@ -228,11 +239,18 @@ public class CachedAutoRefreshManager implements DisposableBean {
             return;
         }
         if (lock.acquireOrRenew()) {
-            if (leader.compareAndSet(false, true)) {
-                logger.info("cached auto refresh leader acquired, ownerToken={}, definitions={}",
-                        ownerToken, definitions.size());
-                scheduleRefreshTasks(true);
+            // Resolving args can invoke business code. Do it only after acquisition and
+            // check that we still own the lease before publishing the resulting tasks.
+            List<AutoRefreshTaskDefinition> scanned = taskSource.get();
+            if (!enabled.get() || !lock.renew()) {
+                loseLeader();
+                return;
             }
+            definitions = Collections.unmodifiableList(new ArrayList<>(scanned));
+            leader.set(true);
+            logger.info("cached auto refresh leader acquired, ownerToken={}, definitions={}",
+                    ownerToken, definitions.size());
+            scheduleRefreshTasks(true);
         }
     }
 
@@ -244,7 +262,7 @@ public class CachedAutoRefreshManager implements DisposableBean {
         return leader.get();
     }
 
-    private boolean confirmLeader() {
+    private synchronized boolean confirmLeader() {
         if (!leader.get()) {
             return false;
         }
@@ -298,19 +316,23 @@ public class CachedAutoRefreshManager implements DisposableBean {
                 task.run();
             } finally {
                 try {
-                    ScheduledFuture<?> future = holder.get();
-                    if (removeWhenDone && future != null) {
-                        refreshFutures.remove(future);
+                    synchronized (refreshFutures) {
+                        if (removeWhenDone) {
+                            refreshFutures.remove(holder.get());
+                        }
                     }
                 } finally {
                     refreshThread.remove();
                 }
             }
         };
-        ScheduledFuture<?> future = executor.schedule(wrapped, delayMillis, TimeUnit.MILLISECONDS);
-        holder.set(future);
-        trackRefreshFuture(future);
-        return future;
+        // A zero-delay task can complete before schedule() returns to the caller.
+        synchronized (refreshFutures) {
+            ScheduledFuture<?> future = executor.schedule(wrapped, delayMillis, TimeUnit.MILLISECONDS);
+            holder.set(future);
+            trackRefreshFuture(future);
+            return future;
+        }
     }
 
     private void trackRefreshFuture(ScheduledFuture<?> future) {
@@ -322,6 +344,7 @@ public class CachedAutoRefreshManager implements DisposableBean {
             logger.warn("cached auto refresh leader lost, ownerToken={}", ownerToken);
         }
         cancelRefreshTasks();
+        definitions = Collections.emptyList();
     }
 
     private void stopLeadership() {
@@ -332,6 +355,7 @@ public class CachedAutoRefreshManager implements DisposableBean {
         }
         boolean wasLeader = leader.getAndSet(false);
         cancelRefreshTasks();
+        definitions = Collections.emptyList();
         if (wasLeader && leaderLock != null) {
             try {
                 leaderLock.release();
@@ -364,10 +388,33 @@ public class CachedAutoRefreshManager implements DisposableBean {
     }
 
     @Override
-    public void destroy() {
+    public synchronized void destroy() {
+        enabled.set(false);
+        taskSource = null;
         stopLeadership();
         executor.shutdownNow();
         leadershipExecutor.shutdownNow();
+    }
+
+    // With no key expression, JetCache uses Object[] arguments as the key.
+    private static final class RunningKey {
+        private final Object[] parts;
+        private final int hash;
+
+        RunningKey(String taskId, Object key) {
+            this.parts = new Object[]{taskId, key};
+            this.hash = Arrays.deepHashCode(parts);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof RunningKey && Arrays.deepEquals(parts, ((RunningKey) other).parts);
+        }
     }
 
     private static class AutoRefreshThreadFactory implements ThreadFactory {

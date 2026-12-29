@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.core;
 
 import com.alicp.jetcache.CacheGetResult;
@@ -10,6 +11,7 @@ import com.alicp.jetcache.redis.lettuce.LettuceConnectionManager;
 import com.qingteng.cacheenhance.jetcache.consistency.context.VersionContext;
 import com.qingteng.cacheenhance.jetcache.consistency.redis.ConsistencyRedisExecutor;
 import com.qingteng.cacheenhance.jetcache.consistency.redis.LettuceConsistencyRedisExecutor;
+import com.qingteng.cacheenhance.jetcache.core.ReadLoadContext;
 import com.qingteng.cacheenhance.jetcache.redis.lettuce.LettuceJetCacheEnhancerRedisService;
 
 import java.util.Collections;
@@ -83,9 +85,9 @@ public class ConsistentRedisCache<K, V> extends AbstractExternalCache<K, V> {
                 operationService.prepareReadLoadIfNeeded(key);
                 return CacheGetResult.EXPIRED_WITHOUT_MSG;
             }
-            operationService.clearPendingReadLoad(key);
             return new CacheGetResult<>(CacheResultCode.SUCCESS, null, holder);
         } catch (Exception e) {
+            ReadLoadContext.putIfAbsent(this, key, null);
             return new CacheGetResult<>(e);
         }
     }

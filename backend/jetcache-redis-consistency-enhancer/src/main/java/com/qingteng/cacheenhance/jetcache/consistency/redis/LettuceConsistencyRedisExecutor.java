@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.redis;
 
 import com.qingteng.cacheenhance.jetcache.redis.JetCacheEnhancerRedisService;
@@ -9,16 +10,21 @@ import java.util.List;
 
 public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor {
 
+    // Switching from a finite TTL to permanent must also clear any previous expiry.
+    private static final String REFRESH_VERSION_TTL =
+            "if ARGV[1] == '-1' then redis.call('persist', KEYS[1]); " +
+            "else redis.call('pexpire', KEYS[1], ARGV[1]); end;";
+
     private static final byte[] READ_VERSION_SCRIPT = (
             "local v = redis.call('get', KEYS[1]);" +
             "if not v then redis.call('set', KEYS[1], '0'); v = '0'; end;" +
-            "if ARGV[1] ~= '-1' then redis.call('pexpire', KEYS[1], ARGV[1]); end;" +
+            REFRESH_VERSION_TTL +
             "return v;"
     ).getBytes(StandardCharsets.UTF_8);
 
     private static final byte[] INCR_VERSION_SCRIPT = (
             "local v = redis.call('incr', KEYS[1]);" +
-            "if ARGV[1] ~= '-1' then redis.call('pexpire', KEYS[1], ARGV[1]); end;" +
+            REFRESH_VERSION_TTL +
             "return v;"
     ).getBytes(StandardCharsets.UTF_8);
 
@@ -39,7 +45,7 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
             "if c == 0 then redis.call('del', KEYS[2]); else redis.call('pexpire', KEYS[2], ARGV[4]); end;" +
             "local v = redis.call('get', KEYS[1]);" +
             "if not v then redis.call('set', KEYS[1], '0'); v = '0'; end;" +
-            "if ARGV[1] ~= '-1' then redis.call('pexpire', KEYS[1], ARGV[1]); end;" +
+            REFRESH_VERSION_TTL +
             "return {v, c};"
     ).getBytes(StandardCharsets.UTF_8);
 
@@ -48,11 +54,12 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
             "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
             "redis.call('zremrangebyscore', KEYS[2], 0, '(' .. tostring(now - ARGV[4]));" +
             "local c = redis.call('zcard', KEYS[2]);" +
+            // Redis does not roll back a script error. INCR must succeed before we create an owner.
+            "redis.call('incr', KEYS[1]);" +
+            REFRESH_VERSION_TTL +
             "redis.call('zadd', KEYS[2], now, ARGV[2]);" +
             "redis.call('pexpire', KEYS[2], ARGV[5]);" +
-            "local v = redis.call('incr', KEYS[1]);" +
-            "if ARGV[1] ~= '-1' then redis.call('pexpire', KEYS[1], ARGV[1]); end;" +
-            "return {v, c};"
+            "return {redis.call('get', KEYS[1]), c};"
     ).getBytes(StandardCharsets.UTF_8);
 
     private static final byte[] INVALIDATE_SCRIPT = (
@@ -61,57 +68,47 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
             "redis.call('zremrangebyscore', KEYS[3], 0, '(' .. tostring(now - ARGV[3]));" +
             "redis.call('del', KEYS[1]);" +
             "redis.call('incr', KEYS[2]);" +
-            "if ARGV[1] ~= '-1' then redis.call('pexpire', KEYS[2], ARGV[1]); end;" +
+            "if ARGV[1] == '-1' then redis.call('persist', KEYS[2]); else redis.call('pexpire', KEYS[2], ARGV[1]); end;" +
+            "if ARGV[5] then redis.call('zrem', KEYS[3], ARGV[5]); end;" +
             "if redis.call('zcard', KEYS[3]) == 0 then redis.call('del', KEYS[3]); else redis.call('pexpire', KEYS[3], ARGV[4]); end;" +
             "return 1;"
     ).getBytes(StandardCharsets.UTF_8);
 
+    private static final String STORE_VALUE =
+            "if ARGV[3] == '-1' then redis.call('set', KEYS[1], ARGV[2]); " +
+            "else redis.call('psetex', KEYS[1], ARGV[3], ARGV[2]); end;";
+
+    private static final String REFRESH_CAS_VERSION_TTL =
+            "if ARGV[4] == '-1' then redis.call('persist', KEYS[2]); " +
+            "else redis.call('pexpire', KEYS[2], ARGV[4]); end;";
+
     private static final byte[] READ_LOAD_CAS_PUT_SCRIPT = (
             "redis.replicate_commands();" +
-            "local current = redis.call('get', KEYS[2]);" +
-            "if not current then current = '0'; end;" +
-            "if tostring(current) == tostring(ARGV[1]) then " +
-            "  if ARGV[3] == '-1' then redis.call('set', KEYS[1], ARGV[2]); else redis.call('psetex', KEYS[1], ARGV[3], ARGV[2]); end;" +
-            "  if ARGV[4] ~= '-1' then redis.call('pexpire', KEYS[2], ARGV[4]); end;" +
-            "  return 1;" +
-            "else " +
-            "  return 0;" +
-            "end;"
+            // A real snapshot always creates the version key. Its absence cannot match version zero.
+            "if redis.call('get', KEYS[2]) ~= ARGV[1] then return 0; end;" +
+            STORE_VALUE +
+            REFRESH_CAS_VERSION_TTL +
+            "return 1;"
     ).getBytes(StandardCharsets.UTF_8);
 
-    private static final byte[] DIRECT_CAS_PUT_SCRIPT = (
+    private static final byte[] WRITE_CAS_PUT_SCRIPT = (
             "redis.replicate_commands();" +
             "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
             "redis.call('zremrangebyscore', KEYS[3], 0, '(' .. tostring(now - ARGV[7]));" +
-            "local current = redis.call('get', KEYS[2]);" +
-            "if not current then current = '0'; end;" +
-            "if tostring(current) == tostring(ARGV[1]) then " +
-            "  if ARGV[3] == '-1' then redis.call('set', KEYS[1], ARGV[2]); else redis.call('psetex', KEYS[1], ARGV[3], ARGV[2]); end;" +
-            "  if ARGV[4] ~= '-1' then redis.call('pexpire', KEYS[2], ARGV[4]); end;" +
-            "  redis.call('zrem', KEYS[3], ARGV[5]); if redis.call('zcard', KEYS[3]) == 0 then redis.call('del', KEYS[3]); else redis.call('pexpire', KEYS[3], ARGV[8]); end;" +
-            "  return 1;" +
-            "else " +
-            "  redis.call('zrem', KEYS[3], ARGV[5]); if redis.call('zcard', KEYS[3]) == 0 then redis.call('del', KEYS[3]); else redis.call('pexpire', KEYS[3], ARGV[8]); end;" +
-            "  return 0;" +
-            "end;"
-    ).getBytes(StandardCharsets.UTF_8);
-
-    private static final byte[] UPDATE_CAS_PUT_OR_DELETE_SCRIPT = (
-            "redis.replicate_commands();" +
-            "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
-            "redis.call('zremrangebyscore', KEYS[3], 0, '(' .. tostring(now - ARGV[7]));" +
-            "local current = redis.call('get', KEYS[2]);" +
-            "if not current then current = '0'; end;" +
-            "if tostring(current) == tostring(ARGV[1]) then " +
-            "  if ARGV[3] == '-1' then redis.call('set', KEYS[1], ARGV[2]); else redis.call('psetex', KEYS[1], ARGV[3], ARGV[2]); end;" +
-            "  if ARGV[4] ~= '-1' then redis.call('pexpire', KEYS[2], ARGV[4]); end;" +
-            "  redis.call('zrem', KEYS[3], ARGV[5]); if redis.call('zcard', KEYS[3]) == 0 then redis.call('del', KEYS[3]); else redis.call('pexpire', KEYS[3], ARGV[8]); end;" +
-            "  return 1;" +
-            "else " +
-            "  redis.call('del', KEYS[1]);" +
-            "  redis.call('zrem', KEYS[3], ARGV[5]); if redis.call('zcard', KEYS[3]) == 0 then redis.call('del', KEYS[3]); else redis.call('pexpire', KEYS[3], ARGV[8]); end;" +
-            "  return 0;" +
-            "end;"
+            // ZREM consumes the writer's lease exactly once and tells us whether it was still live.
+            "local owned = redis.call('zrem', KEYS[3], ARGV[5]);" +
+            "if redis.call('zcard', KEYS[3]) > 0 then redis.call('pexpire', KEYS[3], ARGV[8]); end;" +
+            "if owned == 1 and redis.call('get', KEYS[2]) == ARGV[1] then " +
+            STORE_VALUE +
+            REFRESH_CAS_VERSION_TTL +
+            "return 1; end;" +
+            // A DB update may have committed after its owner expired. Fence reads that started
+            // during this gap. A failed direct put must leave the existing value untouched.
+            "if ARGV[6] == 'WRITE_UPDATE' then " +
+            "redis.call('del', KEYS[1]);" +
+            "redis.call('incr', KEYS[2]);" +
+            REFRESH_CAS_VERSION_TTL +
+            "end; return 0;"
     ).getBytes(StandardCharsets.UTF_8);
 
     private static final byte[] END_WRITE_SCRIPT = (
@@ -239,15 +236,14 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
                     toBytes(cacheTtlMillis),
                     toBytes(versionTtlMillis));
         } else {
-            byte[] script = mode == CasPutMode.WRITE_UPDATE ? UPDATE_CAS_PUT_OR_DELETE_SCRIPT : DIRECT_CAS_PUT_SCRIPT;
-            result = redisService.eval(script, RedisScriptOutput.INTEGER,
+            result = redisService.eval(WRITE_CAS_PUT_SCRIPT, RedisScriptOutput.INTEGER,
                     new byte[][]{cacheKey, versionKey, writeMarkerKey},
                     toBytes(expectedVersion),
                     value,
                     toBytes(cacheTtlMillis),
                     toBytes(versionTtlMillis),
                     ownerId == null ? new byte[0] : ownerId.getBytes(StandardCharsets.UTF_8),
-                    toBytes(nowMillis),
+                    mode.name().getBytes(StandardCharsets.UTF_8),
                     toBytes(writeMarkerTimeoutMillis),
                     toBytes(writeMarkerKeyTtlMillis));
         }
@@ -286,6 +282,25 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
                 toBytes(nowMillis),
                 toBytes(writeMarkerTimeoutMillis),
                 toBytes(writeMarkerKeyTtlMillis));
+        return parseLong(result) == 1L;
+    }
+
+    @Override
+    public boolean invalidateAndEndWrite(byte[] cacheKey,
+                                         byte[] versionKey,
+                                         byte[] writeMarkerKey,
+                                         String ownerId,
+                                         long versionTtlMillis,
+                                         long nowMillis,
+                                         long writeMarkerTimeoutMillis,
+                                         long writeMarkerKeyTtlMillis) {
+        Object result = redisService.eval(INVALIDATE_SCRIPT, RedisScriptOutput.INTEGER,
+                new byte[][]{cacheKey, versionKey, writeMarkerKey},
+                toBytes(versionTtlMillis),
+                toBytes(nowMillis),
+                toBytes(writeMarkerTimeoutMillis),
+                toBytes(writeMarkerKeyTtlMillis),
+                ownerId.getBytes(StandardCharsets.UTF_8));
         return parseLong(result) == 1L;
     }
 

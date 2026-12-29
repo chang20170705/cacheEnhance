@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.autorefresh;
 
 import java.lang.annotation.Documented;
@@ -18,9 +19,11 @@ public @interface CachedAutoRefresh {
 
     long interval() default -1L;
 
-    double intervalRatio() default 0.8D;
+    /** A non-positive value inherits the configured default interval ratio. */
+    double intervalRatio() default -1D;
 
-    long minInterval() default 30_000L;
+    /** Optional per-task minimum in timeUnit. The global minimum is always in milliseconds. */
+    long minInterval() default -1L;
 
     long randomDelay() default 0L;
 

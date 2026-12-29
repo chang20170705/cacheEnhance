@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.core;
 
 import com.alicp.jetcache.CacheResult;
@@ -10,6 +11,7 @@ import com.alicp.jetcache.anno.CacheConsts;
 import com.alicp.jetcache.anno.method.CacheInvokeContext;
 import com.alicp.jetcache.anno.method.ExpressionEvaluator;
 import com.alicp.jetcache.anno.support.CacheUpdateAnnoConfig;
+import com.qingteng.cacheenhance.jetcache.consistency.context.CacheWriteTransaction;
 import com.qingteng.cacheenhance.jetcache.consistency.context.ConsistencyCacheContext;
 import com.qingteng.cacheenhance.jetcache.consistency.context.ConsistencyOperationType;
 import com.qingteng.cacheenhance.jetcache.consistency.context.VersionContext;
@@ -21,14 +23,14 @@ import com.qingteng.cacheenhance.jetcache.consistency.redis.WriteSnapshot;
 import com.qingteng.cacheenhance.jetcache.core.ReadLoadContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -44,8 +46,6 @@ public class ConsistencyCacheOperationService<K, V> {
     private static final Logger logger = LoggerFactory.getLogger(ConsistencyCacheOperationService.class);
     private static final String READ_DURING_WRITE_OWNER = "READ_DURING_WRITE";
     private static final String NULL_KEY = "_$JETCACHE_NULL_KEY$_";
-    private static final ThreadLocal<Map<Object, VersionContext>> PENDING_READ_LOAD =
-            ThreadLocal.withInitial(HashMap::new);
 
     /**
      * Annotation-level write pre-processing for {@code @CacheUpdate}.
@@ -56,8 +56,7 @@ public class ConsistencyCacheOperationService<K, V> {
      */
     public static UpdateInvocation beginCacheUpdate(CacheInvokeContext context) {
         CacheUpdateAnnoConfig update = context.getCacheInvokeConfig().getUpdateAnnoConfig();
-        validatePreMethodExpressions(update);
-        if (update == null || !conditionMatches(context, update)) {
+        if (update == null) {
             return UpdateInvocation.empty();
         }
         Cache<?, ?> cache = context.getCacheFunction().apply(context, update);
@@ -65,10 +64,11 @@ public class ConsistencyCacheOperationService<K, V> {
         if (consistentCache == null) {
             return UpdateInvocation.empty();
         }
+        validatePreMethodExpressions(update);
         List<UpdateScope> contexts = new ArrayList<>();
         List<ConsistencyCacheContext.ExpectedUpdate> expectedUpdates = new ArrayList<>();
         try {
-            for (Object key : keys(context, update)) {
+            for (Object key : conditionMatches(context, update) ? keys(context, update) : Collections.emptyList()) {
                 contexts.add(new UpdateScope(consistentCache, consistentCache.beginWriteUpdate(key, 0, null)));
                 expectedUpdates.add(ConsistencyCacheContext.expectedUpdate(consistentCache, key));
             }
@@ -76,9 +76,9 @@ public class ConsistencyCacheOperationService<K, V> {
             endCacheUpdate(new UpdateInvocation(contexts, null));
             throw e;
         }
-        ConsistencyCacheContext.CacheUpdateInvocation invocation = contexts.isEmpty()
-                ? null
-                : ConsistencyCacheContext.pushCacheUpdateInvocation(expectedUpdates);
+        // Guard even an empty key set. A mutable argument may evaluate differently after the call.
+        ConsistencyCacheContext.CacheUpdateInvocation invocation =
+                ConsistencyCacheContext.pushCacheUpdateInvocation(consistentCache, expectedUpdates);
         return new UpdateInvocation(contexts, invocation);
     }
 
@@ -99,6 +99,8 @@ public class ConsistencyCacheOperationService<K, V> {
                 UpdateScope scope = contexts.get(i);
                 try {
                     scope.cache.endWriteUpdate(scope.context);
+                } catch (RuntimeException e) {
+                    logger.error("Failed to release Redis write marker. Continuing cleanup of remaining keys", e);
                 } finally {
                     ConsistencyCacheContext.pop(scope.context);
                 }
@@ -177,35 +179,114 @@ public class ConsistencyCacheOperationService<K, V> {
      * and direct put creates and finishes its own write scope.
      */
     public CacheResult put(K key, V value, long expireAfterWrite, TimeUnit timeUnit) {
-        VersionContext autoReadLoadContext = pushPendingReadLoadIfApplicable(key);
         try {
-            return putWithCurrentContext(key, value, expireAfterWrite, timeUnit);
-        } finally {
-            if (autoReadLoadContext != null) {
-                ConsistencyCacheContext.pop(autoReadLoadContext);
+            long ttl = versionTtlMillis(expireAfterWrite, timeUnit);
+            byte[] physicalKey = cache.cacheKey(key);
+            VersionContext context = ConsistencyCacheContext.peek(cache, key);
+            boolean nestedWrite = context != null && context.getOperationType() == ConsistencyOperationType.WRITE_UPDATE
+                    && context.belongsToCurrentFrame();
+            if (ReadLoadContext.isActive(cache, key) && !nestedWrite) {
+                // A loader must never acquire a new write version or consume an enclosing writer.
+                context = (VersionContext) ReadLoadContext.get(cache, key);
+                if (context == null || !context.matchesPhysicalKey(physicalKey)) {
+                    return new CacheResult(CacheResultCode.FAIL, "missing or changed read snapshot");
+                }
+            } else {
+                ConsistencyCacheContext.CacheUpdateInvocation invocation =
+                        ConsistencyCacheContext.currentCacheUpdateInvocation(cache);
+                if ((invocation != null && (!nestedWrite || !invocation.contains(cache, key)))
+                        || (context != null && !context.matchesPhysicalKey(physicalKey))) {
+                    logger.error("@CacheUpdate lost its write context or changed key. Invalidating the target");
+                    invalidateOrDefer(physicalKey, ttl, null);
+                    return new CacheResult(CacheResultCode.FAIL, "@CacheUpdate final PUT lost WRITE_UPDATE context");
+                }
             }
+            if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                if (context != null && context.getOperationType() == ConsistencyOperationType.READ_LOAD) {
+                    return new CacheResult(CacheResultCode.FAIL, "transactional load is private");
+                }
+                return invalidateOrDefer(physicalKey, ttl, context);
+            }
+            return putWithCurrentContext(physicalKey, context, value, cacheTtlMillis(expireAfterWrite, timeUnit), ttl);
+        } catch (Exception e) {
+            return new CacheResult(e);
         }
     }
 
-    /**
-     * Deletes cache value and advances version. This is used by @CacheInvalidate, direct remove,
-     * removeAll and refresh-null cleanup.
-     */
     public CacheResult remove(K key) {
         try {
-            boolean success = redisExecutor.invalidate(cache.cacheKey(key), cache.versionKey(key), cache.writeMarkerKey(key),
-                    defaultVersionTtlMillis(), nowMillis(), writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis());
-            clearPendingReadLoad(key);
-            return success ? CacheResult.SUCCESS_WITHOUT_MSG : CacheResult.FAIL_WITHOUT_MSG;
+            return invalidateOrDefer(cache.cacheKey(key), defaultVersionTtlMillis(), null);
         } catch (Exception e) {
             return new CacheResult(e);
         }
     }
 
     /**
-     * Keeps JetCache putIfAbsent semantics. It is intentionally outside the version/writeMarker
-     * protocol and therefore only clears pending read-load state for this key.
+     * An update can join an outer transaction. Its method return does not imply commit.
+     * Capture physical keys now, as arguments and thread-local scopes may be gone at completion.
+     * Never replay a saved value after commit, as a later writer may already have committed.
      */
+    private CacheResult invalidateOrDefer(byte[] key, long ttl, VersionContext context) {
+        byte[] cacheKey = key.clone();
+        byte[] versionKey = VersionKeyGenerator.versionKey(cacheKey, config.getVersionKeyPrefix());
+        byte[] markerKey = VersionKeyGenerator.markerKey(cacheKey, config.getWriteMarkerKeyPrefix());
+        if (!TransactionSynchronizationManager.isActualTransactionActive()) {
+            return invalidate(cacheKey, versionKey, markerKey, ttl, context)
+                    ? CacheResult.SUCCESS_WITHOUT_MSG : CacheResult.FAIL_WITHOUT_MSG;
+        }
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            logger.error("Cannot schedule Redis invalidation. Spring transaction synchronization is disabled");
+            return CacheResult.FAIL_WITHOUT_MSG;
+        }
+        boolean resumed = CacheWriteTransaction.resumedWithinCall();
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCompletion(int status) {
+                try {
+                    if (status != STATUS_ROLLED_BACK) {
+                        // On an unknown outcome, drop the cached value rather than trusting it.
+                        invalidate(cacheKey, versionKey, markerKey, ttl, context);
+                    }
+                } catch (RuntimeException e) {
+                    logger.error("Redis invalidation after transaction completion failed", e);
+                } finally {
+                    if (context != null && !context.isWriteMarkerCleared()) {
+                        try {
+                            releaseMarker(markerKey, context);
+                        } catch (RuntimeException e) {
+                            logger.error("Redis write marker cleanup after transaction completion failed", e);
+                        }
+                    }
+                }
+            }
+        });
+        if (context != null) {
+            context.markDeferred();
+        }
+        // A nested transaction may already have committed, even if this transaction later
+        // rolls back. Invalidate now as well. Keep the outer completion guard because the
+        // method may have performed additional writes after resuming its caller.
+        if (resumed && !invalidate(cacheKey, versionKey, markerKey, ttl, null)) {
+            return CacheResult.FAIL_WITHOUT_MSG;
+        }
+        return CacheResult.SUCCESS_WITHOUT_MSG;
+    }
+
+    private boolean invalidate(byte[] key, byte[] version, byte[] marker, long ttl, VersionContext context) {
+        boolean success = context == null
+                ? redisExecutor.invalidate(key, version, marker, ttl, nowMillis(), writeMarkerTimeoutMillis(),
+                        writeMarkerKeyTtlMillis())
+                : redisExecutor.invalidateAndEndWrite(key, version, marker, context.getOwnerId(), ttl, nowMillis(),
+                        writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis());
+        if (!success) {
+            logger.error("Redis cache invalidation failed");
+        } else if (context != null) {
+            context.markWriteMarkerCleared();
+        }
+        return success;
+    }
+
+    /** JetCache putIfAbsent is intentionally outside the version/writeMarker protocol. */
     public CacheResult putIfAbsent(K key, V value, long expireAfterWrite, TimeUnit timeUnit) {
         if (!(key instanceof String) || !((String) key).startsWith("autoRefresh:")) {
             logger.warn("putIfAbsent is not protected by redis.consistency version/writeMarker protocol; caller must ensure value correctness, key={}", key);
@@ -214,7 +295,6 @@ public class ConsistencyCacheOperationService<K, V> {
             long cacheTtlMillis = cacheTtlMillis(expireAfterWrite, timeUnit);
             byte[] encoded = config.getValueEncoder().apply(holder(value, cacheTtlMillis));
             boolean success = redisExecutor.putIfAbsent(cache.cacheKey(key), encoded, cacheTtlMillis);
-            clearPendingReadLoad(key);
             return success ? CacheResult.SUCCESS_WITHOUT_MSG : CacheResult.EXISTS_WITHOUT_MSG;
         } catch (Exception e) {
             return new CacheResult(e);
@@ -226,114 +306,114 @@ public class ConsistencyCacheOperationService<K, V> {
      * finished by explicit PUT/REMOVE, and still gets a defensive cleanup by endWriteUpdate.
      */
     public VersionContext beginWriteUpdate(K key, long expireAfterWrite, TimeUnit timeUnit) {
-        clearPendingReadLoad(key);
+        byte[] physicalKey = cache.cacheKey(key);
         String ownerId = newOwnerId();
-        WriteSnapshot snapshot = redisExecutor.beginWrite(cache.versionKey(key), cache.writeMarkerKey(key), ownerId,
+        WriteSnapshot snapshot = redisExecutor.beginWrite(
+                VersionKeyGenerator.versionKey(physicalKey, config.getVersionKeyPrefix()),
+                VersionKeyGenerator.markerKey(physicalKey, config.getWriteMarkerKeyPrefix()), ownerId,
                 nowMillis(), writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis(),
                 versionTtlMillis(expireAfterWrite, timeUnit));
-        return ConsistencyCacheContext.push(key, snapshot.getVersion(), ConsistencyOperationType.WRITE_UPDATE, ownerId,
-                snapshot.isHadActiveWrite());
+        return ConsistencyCacheContext.push(new VersionContext(cache, key, physicalKey, snapshot.getVersion(),
+                ConsistencyOperationType.WRITE_UPDATE, ownerId, snapshot.isHadActiveWrite()));
     }
 
-    /**
-     * Defensive write-marker cleanup. Normal PUT conflict/success paths mark the context finished;
-     * this method only performs Redis cleanup when a started write scope did not reach such a path.
-     */
     public void endWriteUpdate(VersionContext context) {
-        @SuppressWarnings("unchecked")
-        K key = (K) context.getKey();
-        if (context.getOwnerId() != null && !context.isWriteMarkerCleared()) {
-            boolean success = redisExecutor.endWrite(cache.writeMarkerKey(key), context.getOwnerId(), nowMillis(),
-                    writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis());
-            if (success) {
-                context.markWriteMarkerCleared();
-            }
-        }
-    }
-
-    /**
-     * Captures the read-load version snapshot after a cache miss. If a writer was already active,
-     * this snapshot is marked so the later loader result can skip Redis PUT entirely.
-     */
-    public void prepareReadLoadIfNeeded(K key) {
-        if (!ReadLoadContext.isActive()) {
+        if (context.getOwnerId() == null || context.isWriteMarkerCleared() || context.isDeferred()) {
             return;
         }
-        ReadSnapshot snapshot = redisExecutor.readSnapshot(cache.versionKey(key), cache.writeMarkerKey(key),
-                defaultVersionTtlMillis(), nowMillis(), writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis());
-        VersionContext context = new VersionContext(key, snapshot.getVersion(), ConsistencyOperationType.READ_LOAD,
-                snapshot.isReadDuringWrite() ? READ_DURING_WRITE_OWNER : null);
-        PENDING_READ_LOAD.get().put(key, context);
+        byte[] physicalKey = context.getPhysicalKey();
+        @SuppressWarnings("unchecked")
+        K key = (K) context.getKey();
+        releaseMarker(physicalKey == null ? cache.writeMarkerKey(key)
+                : VersionKeyGenerator.markerKey(physicalKey, config.getWriteMarkerKeyPrefix()), context);
     }
 
-    public void clearPendingReadLoad(K key) {
-        clearPendingReadLoadForKey(key);
-    }
-
-    public static void clearPendingReadLoadForKey(Object key) {
-        Map<Object, VersionContext> byKey = PENDING_READ_LOAD.get();
-        byKey.remove(key);
-        cleanupPendingIfEmpty();
-    }
-
-    private CacheResult putWithCurrentContext(K key, V value, long expireAfterWrite, TimeUnit timeUnit) {
-        try {
-            long cacheTtlMillis = cacheTtlMillis(expireAfterWrite, timeUnit);
-            long versionTtlMillis = versionTtlMillis(expireAfterWrite, timeUnit);
-            byte[] cacheKey = cache.cacheKey(key);
-            byte[] versionKey = cache.versionKey(key);
-            byte[] writeMarkerKey = cache.writeMarkerKey(key);
-            VersionContext context = ConsistencyCacheContext.peek(key);
-            ConsistencyCacheContext.CacheUpdateInvocation updateInvocation =
-                    ConsistencyCacheContext.currentCacheUpdateInvocation(cache);
-            if (updateInvocation != null
-                    && (context == null
-                    || context.getOperationType() != ConsistencyOperationType.WRITE_UPDATE
-                    || !updateInvocation.contains(cache, key))) {
-                return failClosedCacheUpdatePut(key, versionTtlMillis);
-            }
-
-            PutPlan plan = resolvePutPlan(key, context, versionTtlMillis, cacheKey, versionKey, writeMarkerKey);
-            if (plan.result != null) {
-                return plan.result;
-            }
-
-            CasPutOutcome outcome;
-            try {
-                byte[] encoded = config.getValueEncoder().apply(holder(value, cacheTtlMillis));
-                outcome = redisExecutor.casPut(cacheKey, versionKey, writeMarkerKey, plan.expectedVersion,
-                        plan.ownerId, encoded, cacheTtlMillis, versionTtlMillis, nowMillis(),
-                        writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis(), plan.mode);
-                if (plan.mode == CasPutMode.WRITE_UPDATE) {
-                    context.markWriteMarkerCleared();
-                }
-            } catch (Exception e) {
-                if (plan.directWrite) {
-                    redisExecutor.endWrite(writeMarkerKey, plan.ownerId, nowMillis(), writeMarkerTimeoutMillis(),
-                            writeMarkerKeyTtlMillis());
-                }
-                throw e;
-            }
-            if (outcome == CasPutOutcome.SUCCESS) {
-                return CacheResult.SUCCESS_WITHOUT_MSG;
-            }
-            if (outcome == CasPutOutcome.VERSION_CONFLICT) {
-                return new CacheResult(CacheResultCode.FAIL, "version conflict");
-            }
-            return CacheResult.FAIL_WITHOUT_MSG;
-        } catch (Exception e) {
-            return new CacheResult(e);
+    private void releaseMarker(byte[] markerKey, VersionContext context) {
+        if (redisExecutor.endWrite(markerKey, context.getOwnerId(), nowMillis(), writeMarkerTimeoutMillis(),
+                writeMarkerKeyTtlMillis())) {
+            context.markWriteMarkerCleared();
+        } else {
+            logger.warn("Failed to release Redis write marker");
         }
     }
 
-    private PutPlan resolvePutPlan(K key,
-                                   VersionContext context,
+    public void prepareReadLoadIfNeeded(K key) {
+        if (!ReadLoadContext.isActive(cache, key)) {
+            return;
+        }
+        byte[] physicalKey = cache.cacheKey(key);
+        ReadSnapshot snapshot = redisExecutor.readSnapshot(
+                VersionKeyGenerator.versionKey(physicalKey, config.getVersionKeyPrefix()),
+                VersionKeyGenerator.markerKey(physicalKey, config.getWriteMarkerKeyPrefix()),
+                defaultVersionTtlMillis(), nowMillis(), writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis());
+        VersionContext context = new VersionContext(cache, key, physicalKey, snapshot.getVersion(),
+                ConsistencyOperationType.READ_LOAD, snapshot.isReadDuringWrite() ? READ_DURING_WRITE_OWNER : null, false);
+        ReadLoadContext.putIfAbsent(cache, key, context);
+    }
+
+    /** @deprecated Read snapshots are scoped to the loader and are released automatically. */
+    @Deprecated
+    public void clearPendingReadLoad(K key) {
+        ReadLoadContext.discard(cache, key);
+    }
+
+    /** @deprecated Prefer automatic cleanup on loader exit. */
+    @Deprecated
+    public static void clearPendingReadLoadForKey(Object key) {
+        ReadLoadContext.discard(null, key);
+    }
+
+    private CacheResult putWithCurrentContext(byte[] cacheKey, VersionContext context, V value,
+                                              long cacheTtlMillis, long versionTtlMillis) {
+        byte[] versionKey = VersionKeyGenerator.versionKey(cacheKey, config.getVersionKeyPrefix());
+        byte[] writeMarkerKey = VersionKeyGenerator.markerKey(cacheKey, config.getWriteMarkerKeyPrefix());
+        PutPlan plan = resolvePutPlan(context, versionTtlMillis, cacheKey, versionKey, writeMarkerKey);
+        if (plan.result != null) {
+            return plan.result;
+        }
+
+        CasPutOutcome outcome;
+        try {
+            byte[] encoded = config.getValueEncoder().apply(holder(value, cacheTtlMillis));
+            outcome = redisExecutor.casPut(cacheKey, versionKey, writeMarkerKey, plan.expectedVersion,
+                    plan.ownerId, encoded, cacheTtlMillis, versionTtlMillis, nowMillis(),
+                    writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis(), plan.mode);
+        } catch (Exception e) {
+            if (plan.mode == CasPutMode.WRITE_UPDATE) {
+                logger.error("Redis update failed. Invalidating the previous value", e);
+                try {
+                    invalidate(cacheKey, versionKey, writeMarkerKey, versionTtlMillis, context);
+                } catch (RuntimeException cleanupFailure) {
+                    logger.error("Could not invalidate after Redis update failure", cleanupFailure);
+                }
+            } else if (plan.directWrite) {
+                redisExecutor.endWrite(writeMarkerKey, plan.ownerId, nowMillis(), writeMarkerTimeoutMillis(),
+                        writeMarkerKeyTtlMillis());
+            }
+            return new CacheResult(e);
+        }
+        if (plan.mode == CasPutMode.WRITE_UPDATE) {
+            if (outcome == CasPutOutcome.SUCCESS || outcome == CasPutOutcome.VERSION_CONFLICT) {
+                context.markWriteMarkerCleared();
+            } else {
+                invalidate(cacheKey, versionKey, writeMarkerKey, versionTtlMillis, context);
+            }
+        }
+        if (outcome == CasPutOutcome.SUCCESS) {
+            return CacheResult.SUCCESS_WITHOUT_MSG;
+        }
+        if (outcome == CasPutOutcome.VERSION_CONFLICT) {
+            return new CacheResult(CacheResultCode.FAIL, "version conflict");
+        }
+        return CacheResult.FAIL_WITHOUT_MSG;
+    }
+
+    private PutPlan resolvePutPlan(VersionContext context,
                                    long versionTtlMillis,
                                    byte[] cacheKey,
                                    byte[] versionKey,
                                    byte[] writeMarkerKey) {
         if (context == null) {
-            clearPendingReadLoad(key);
             String ownerId = newOwnerId();
             WriteSnapshot snapshot = redisExecutor.beginWrite(versionKey, writeMarkerKey, ownerId, nowMillis(),
                     writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis(), versionTtlMillis);
@@ -347,47 +427,11 @@ public class ConsistencyCacheOperationService<K, V> {
             return PutPlan.finished(new CacheResult(CacheResultCode.FAIL, "write in progress"));
         }
         if (mode == CasPutMode.WRITE_UPDATE && context.isWriteStartedWithActiveMarker()) {
-            boolean success = redisExecutor.deleteAndEndWrite(cacheKey, writeMarkerKey, context.getOwnerId(),
-                    nowMillis(), writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis());
-            if (success) {
-                context.markWriteMarkerCleared();
-            }
+            boolean success = invalidate(cacheKey, versionKey, writeMarkerKey, versionTtlMillis, context);
             return PutPlan.finished(success ? new CacheResult(CacheResultCode.FAIL, "concurrent write in progress")
                     : CacheResult.FAIL_WITHOUT_MSG);
         }
         return PutPlan.context(context.getVersion(), context.getOwnerId(), mode);
-    }
-
-    private CacheResult failClosedCacheUpdatePut(K key, long versionTtlMillis) {
-        logger.error("@CacheUpdate final PUT lost WRITE_UPDATE context or key mismatched; invalidate instead of direct put, key={}",
-                key);
-        try {
-            redisExecutor.invalidate(cache.cacheKey(key), cache.versionKey(key), cache.writeMarkerKey(key),
-                    versionTtlMillis, nowMillis(), writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis());
-            clearPendingReadLoad(key);
-            return new CacheResult(CacheResultCode.FAIL, "@CacheUpdate final PUT lost WRITE_UPDATE context");
-        } catch (Exception e) {
-            return new CacheResult(e);
-        }
-    }
-
-    private VersionContext pushPendingReadLoadIfApplicable(K key) {
-        if (!ReadLoadContext.isActive()) {
-            clearPendingReadLoad(key);
-            return null;
-        }
-        VersionContext pending = PENDING_READ_LOAD.get().remove(key);
-        cleanupPendingIfEmpty();
-        if (pending == null || ConsistencyCacheContext.peek(key) != null) {
-            return null;
-        }
-        return ConsistencyCacheContext.push(key, pending.getVersion(), pending.getOperationType(), pending.getOwnerId());
-    }
-
-    private static void cleanupPendingIfEmpty() {
-        if (PENDING_READ_LOAD.get().isEmpty()) {
-            PENDING_READ_LOAD.remove();
-        }
     }
 
     private static boolean conditionMatches(CacheInvokeContext context, CacheUpdateAnnoConfig update) {
@@ -431,8 +475,28 @@ public class ConsistencyCacheOperationService<K, V> {
         }
     }
 
-    private static boolean containsResultReference(String expression) {
-        return expression != null && expression.contains("#result");
+    /** A parameter such as #resultId and a quoted literal such as '#result' are legal keys. */
+    public static boolean containsResultReference(String expression) {
+        if (expression == null) {
+            return false;
+        }
+        char quote = 0;
+        for (int i = 0; i < expression.length(); i++) {
+            char ch = expression.charAt(i);
+            if (quote != 0) {
+                if (ch == quote) {
+                    quote = 0;
+                }
+            } else if (ch == '\'' || ch == '"') {
+                quote = ch;
+            } else if (expression.startsWith("#result", i)) {
+                int end = i + "#result".length();
+                if (end == expression.length() || !Character.isJavaIdentifierPart(expression.charAt(end))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static Iterable<?> keys(CacheInvokeContext context, CacheUpdateAnnoConfig update) {

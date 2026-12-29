@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE. -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
@@ -6,11 +7,18 @@
 
     <groupId>com.qingteng.cacheenhance</groupId>
     <artifactId>JetCacheEnhancerProject</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.2.0-SNAPSHOT</version>
     <packaging>pom</packaging>
 
     <name>JetCacheEnhancerProject</name>
     <description>Aggregator and dependency management for JetCache enhancer modules.</description>
+
+    <licenses>
+        <license>
+            <name>CacheEnhance Source-Available License 1.0 (Claude processing restricted)</name>
+            <comments>See META-INF/LICENSE and META-INF/NOTICE for scope and prior licenses.</comments>
+        </license>
+    </licenses>
 
     <modules>
         <module>../jetcache-enhancer-core</module>
@@ -33,6 +41,20 @@
 
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>org.junit</groupId>
+                <artifactId>junit-bom</artifactId>
+                <version>${junit.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-dependencies</artifactId>
+                <version>${spring.boot.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <dependency>
                 <groupId>com.qingteng.cacheenhance</groupId>
                 <artifactId>jetcache-enhancer-core</artifactId>
@@ -122,6 +144,20 @@
     </dependencyManagement>
 
     <build>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+            </resource>
+            <resource>
+                <directory>${project.basedir}/../..</directory>
+                <targetPath>META-INF</targetPath>
+                <includes>
+                    <include>LICENSE</include>
+                    <include>NOTICE</include>
+                    <include>LICENSES/Apache-2.0.txt</include>
+                </includes>
+            </resource>
+        </resources>
         <pluginManagement>
             <plugins>
                 <plugin>

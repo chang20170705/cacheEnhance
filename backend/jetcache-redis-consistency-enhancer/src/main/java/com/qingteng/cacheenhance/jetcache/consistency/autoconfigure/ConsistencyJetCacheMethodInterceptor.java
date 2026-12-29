@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.autoconfigure;
 
 import com.alicp.jetcache.CacheManager;
@@ -7,6 +8,7 @@ import com.alicp.jetcache.anno.method.CacheInvokeContext;
 import com.alicp.jetcache.anno.support.ConfigMap;
 import com.alicp.jetcache.anno.support.ConfigProvider;
 import com.alicp.jetcache.anno.support.GlobalCacheConfig;
+import com.qingteng.cacheenhance.jetcache.consistency.context.CacheWriteTransaction;
 import com.qingteng.cacheenhance.jetcache.consistency.core.ConsistencyCacheOperationService;
 import org.aopalliance.intercept.MethodInterceptor;
 import org.aopalliance.intercept.MethodInvocation;
@@ -31,27 +33,29 @@ public class ConsistencyJetCacheMethodInterceptor implements MethodInterceptor {
     }
 
     /**
-     * Wraps JetCache method advice only for {@code @CacheUpdate}.
+     * Observes transaction suspension during update and invalidation advice.
      *
      * <p>The wrapper opens write scopes before the original JetCache advice invokes the business
      * method, so later JetCache final PUT can consume the same version/owner context.</p>
      */
     @Override
     public Object invoke(MethodInvocation invocation) throws Throwable {
-        CacheInvokeContext context = createUpdateContext(invocation);
+        CacheInvokeContext context = createWriteContext(invocation);
         if (context == null) {
             return delegate.invoke(invocation);
         }
-        ConsistencyCacheOperationService.UpdateInvocation updateInvocation =
-                ConsistencyCacheOperationService.beginCacheUpdate(context);
-        try {
-            return delegate.invoke(invocation);
-        } finally {
-            ConsistencyCacheOperationService.endCacheUpdate(updateInvocation);
+        try (CacheWriteTransaction ignored = CacheWriteTransaction.observe()) {
+            ConsistencyCacheOperationService.UpdateInvocation updateInvocation =
+                    ConsistencyCacheOperationService.beginCacheUpdate(context);
+            try {
+                return delegate.invoke(invocation);
+            } finally {
+                ConsistencyCacheOperationService.endCacheUpdate(updateInvocation);
+            }
         }
     }
 
-    private CacheInvokeContext createUpdateContext(MethodInvocation invocation) {
+    private CacheInvokeContext createWriteContext(MethodInvocation invocation) {
         if (!methodCacheEnabled()) {
             return null;
         }
@@ -68,7 +72,8 @@ public class ConsistencyJetCacheMethodInterceptor implements MethodInterceptor {
             config = findConfig(configMethod, target.getClass());
         }
         if (config == null || config == CacheInvokeConfig.getNoCacheInvokeConfigInstance()
-                || config.getUpdateAnnoConfig() == null) {
+                || (config.getUpdateAnnoConfig() == null
+                && (config.getInvalidateAnnoConfigs() == null || config.getInvalidateAnnoConfigs().isEmpty()))) {
             return null;
         }
         CacheInvokeContext context = configProvider().newContext(cacheManager()).createCacheInvokeContext(cacheConfigMap());

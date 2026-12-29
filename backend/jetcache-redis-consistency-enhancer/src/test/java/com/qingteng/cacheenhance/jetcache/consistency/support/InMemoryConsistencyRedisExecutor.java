@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.support;
 
 import com.qingteng.cacheenhance.jetcache.consistency.redis.CasPutMode;
@@ -20,7 +21,7 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
     private final Map<String, AtomicInteger> counters = new ConcurrentHashMap<>();
 
     @Override
-    public byte[] get(byte[] cacheKey) {
+    public synchronized byte[] get(byte[] cacheKey) {
         Entry entry = values.get(new Key(cacheKey));
         if (entry == null || entry.isExpired()) {
             return null;
@@ -29,7 +30,7 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
     }
 
     @Override
-    public long readVersion(byte[] versionKey, long versionTtlMillis) {
+    public synchronized long readVersion(byte[] versionKey, long versionTtlMillis) {
         counters.computeIfAbsent("readVersion", ignored -> new AtomicInteger()).incrementAndGet();
         VersionEntry entry = versions.compute(new Key(versionKey), (key, old) -> {
             VersionEntry current = old == null || old.isExpired() ? new VersionEntry(0L) : old;
@@ -68,11 +69,11 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
     }
 
     @Override
-    public long incrVersion(byte[] versionKey, long versionTtlMillis) {
+    public synchronized long incrVersion(byte[] versionKey, long versionTtlMillis) {
         counters.computeIfAbsent("incrVersion", ignored -> new AtomicInteger()).incrementAndGet();
         VersionEntry entry = versions.compute(new Key(versionKey), (key, old) -> {
             VersionEntry current = old == null || old.isExpired() ? new VersionEntry(0L) : old;
-            current.version++;
+            current.version = Math.incrementExact(current.version);
             current.refresh(versionTtlMillis);
             return current;
         });
@@ -80,10 +81,10 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
     }
 
     @Override
-    public boolean hasActiveWrite(byte[] writeMarkerKey,
-                                  long nowMillis,
-                                  long writeMarkerTimeoutMillis,
-                                  long writeMarkerKeyTtlMillis) {
+    public synchronized boolean hasActiveWrite(byte[] writeMarkerKey,
+                                               long nowMillis,
+                                               long writeMarkerTimeoutMillis,
+                                               long writeMarkerKeyTtlMillis) {
         counters.computeIfAbsent("hasActiveWrite", ignored -> new AtomicInteger()).incrementAndGet();
         Key markerKey = new Key(writeMarkerKey);
         MarkerEntry marker = markers.get(markerKey);
@@ -100,14 +101,15 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
     }
 
     @Override
-    public WriteSnapshot beginWrite(byte[] versionKey,
-                                    byte[] writeMarkerKey,
-                                    String ownerId,
-                                    long nowMillis,
-                                    long writeMarkerTimeoutMillis,
-                                    long writeMarkerKeyTtlMillis,
-                                    long versionTtlMillis) {
+    public synchronized WriteSnapshot beginWrite(byte[] versionKey,
+                                                 byte[] writeMarkerKey,
+                                                 String ownerId,
+                                                 long nowMillis,
+                                                 long writeMarkerTimeoutMillis,
+                                                 long writeMarkerKeyTtlMillis,
+                                                 long versionTtlMillis) {
         counters.computeIfAbsent("beginWrite", ignored -> new AtomicInteger()).incrementAndGet();
+        long version = incrVersion(versionKey, versionTtlMillis);
         Key markerKey = new Key(writeMarkerKey);
         final boolean[] hadActiveWrite = new boolean[1];
         markers.compute(markerKey, (key, old) -> {
@@ -118,57 +120,56 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
             current.refresh(nowMillis, writeMarkerKeyTtlMillis);
             return current;
         });
-        return new WriteSnapshot(incrVersion(versionKey, versionTtlMillis), hadActiveWrite[0]);
+        return new WriteSnapshot(version, hadActiveWrite[0]);
     }
 
     @Override
-    public CasPutOutcome casPut(byte[] cacheKey,
-                                byte[] versionKey,
-                                byte[] writeMarkerKey,
-                                long expectedVersion,
-                                String ownerId,
-                                byte[] value,
-                                long cacheTtlMillis,
-                                long versionTtlMillis,
-                                long nowMillis,
-                                long writeMarkerTimeoutMillis,
-                                long writeMarkerKeyTtlMillis,
-                                CasPutMode mode) {
+    public synchronized CasPutOutcome casPut(byte[] cacheKey,
+                                             byte[] versionKey,
+                                             byte[] writeMarkerKey,
+                                             long expectedVersion,
+                                             String ownerId,
+                                             byte[] value,
+                                             long cacheTtlMillis,
+                                             long versionTtlMillis,
+                                             long nowMillis,
+                                             long writeMarkerTimeoutMillis,
+                                             long writeMarkerKeyTtlMillis,
+                                             CasPutMode mode) {
         counters.computeIfAbsent("casPut:" + mode.name(), ignored -> new AtomicInteger()).incrementAndGet();
-        Key markerKey = new Key(writeMarkerKey);
-        MarkerEntry marker = markers.get(markerKey);
-        if (mode != CasPutMode.READ_LOAD && marker != null) {
-            marker.removeExpired(nowMillis, writeMarkerTimeoutMillis);
-            if (marker.owners.isEmpty()) {
-                markers.remove(markerKey);
+        boolean canPublish = mode == CasPutMode.READ_LOAD;
+        if (!canPublish) {
+            Key markerKey = new Key(writeMarkerKey);
+            MarkerEntry marker = markers.get(markerKey);
+            if (marker != null) {
+                marker.removeExpired(nowMillis, writeMarkerTimeoutMillis);
+                canPublish = ownerId != null && marker.owners.remove(ownerId) != null;
+                if (marker.owners.isEmpty()) {
+                    markers.remove(markerKey);
+                } else {
+                    marker.refresh(nowMillis, writeMarkerKeyTtlMillis);
+                }
             }
         }
-        Key version = new Key(versionKey);
-        VersionEntry versionEntry = versions.get(version);
-        long currentVersion = versionEntry == null || versionEntry.isExpired() ? 0L : versionEntry.version;
-        if (currentVersion == expectedVersion) {
+        VersionEntry version = versions.get(new Key(versionKey));
+        if (canPublish && version != null && !version.isExpired() && version.version == expectedVersion) {
             values.put(new Key(cacheKey), new Entry(value, cacheTtlMillis));
-            versions.compute(version, (key, old) -> {
-                VersionEntry current = old == null || old.isExpired() ? new VersionEntry(expectedVersion) : old;
-                current.refresh(versionTtlMillis);
-                return current;
-            });
-            cleanupOwner(markerKey, ownerId, nowMillis, writeMarkerKeyTtlMillis, mode);
+            version.refresh(versionTtlMillis);
             return CasPutOutcome.SUCCESS;
         }
         if (mode == CasPutMode.WRITE_UPDATE) {
             values.remove(new Key(cacheKey));
+            incrVersion(versionKey, versionTtlMillis);
         }
-        cleanupOwner(markerKey, ownerId, nowMillis, writeMarkerKeyTtlMillis, mode);
         return CasPutOutcome.VERSION_CONFLICT;
     }
 
     @Override
-    public boolean endWrite(byte[] writeMarkerKey,
-                            String ownerId,
-                            long nowMillis,
-                            long writeMarkerTimeoutMillis,
-                            long writeMarkerKeyTtlMillis) {
+    public synchronized boolean endWrite(byte[] writeMarkerKey,
+                                         String ownerId,
+                                         long nowMillis,
+                                         long writeMarkerTimeoutMillis,
+                                         long writeMarkerKeyTtlMillis) {
         counters.computeIfAbsent("endWrite", ignored -> new AtomicInteger()).incrementAndGet();
         Key markerKey = new Key(writeMarkerKey);
         MarkerEntry marker = markers.get(markerKey);
@@ -186,12 +187,12 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
     }
 
     @Override
-    public boolean deleteAndEndWrite(byte[] cacheKey,
-                                     byte[] writeMarkerKey,
-                                     String ownerId,
-                                     long nowMillis,
-                                     long writeMarkerTimeoutMillis,
-                                     long writeMarkerKeyTtlMillis) {
+    public synchronized boolean deleteAndEndWrite(byte[] cacheKey,
+                                                  byte[] writeMarkerKey,
+                                                  String ownerId,
+                                                  long nowMillis,
+                                                  long writeMarkerTimeoutMillis,
+                                                  long writeMarkerKeyTtlMillis) {
         counters.computeIfAbsent("deleteAndEndWrite", ignored -> new AtomicInteger()).incrementAndGet();
         values.remove(new Key(cacheKey));
         Key markerKey = new Key(writeMarkerKey);
@@ -210,13 +211,27 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
     }
 
     @Override
-    public boolean invalidate(byte[] cacheKey,
-                              byte[] versionKey,
-                              byte[] writeMarkerKey,
-                              long versionTtlMillis,
-                              long nowMillis,
-                              long writeMarkerTimeoutMillis,
-                              long writeMarkerKeyTtlMillis) {
+    public synchronized boolean invalidateAndEndWrite(byte[] cacheKey,
+                                                      byte[] versionKey,
+                                                      byte[] writeMarkerKey,
+                                                      String ownerId,
+                                                      long versionTtlMillis,
+                                                      long nowMillis,
+                                                      long writeMarkerTimeoutMillis,
+                                                      long writeMarkerKeyTtlMillis) {
+        counters.computeIfAbsent("invalidateAndEndWrite", ignored -> new AtomicInteger()).incrementAndGet();
+        return ConsistencyRedisExecutor.super.invalidateAndEndWrite(cacheKey, versionKey, writeMarkerKey,
+                ownerId, versionTtlMillis, nowMillis, writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis);
+    }
+
+    @Override
+    public synchronized boolean invalidate(byte[] cacheKey,
+                                           byte[] versionKey,
+                                           byte[] writeMarkerKey,
+                                           long versionTtlMillis,
+                                           long nowMillis,
+                                           long writeMarkerTimeoutMillis,
+                                           long writeMarkerKeyTtlMillis) {
         counters.computeIfAbsent("invalidate", ignored -> new AtomicInteger()).incrementAndGet();
         Key markerKey = new Key(writeMarkerKey);
         MarkerEntry marker = markers.get(markerKey);
@@ -234,7 +249,7 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
     }
 
     @Override
-    public boolean putIfAbsent(byte[] cacheKey, byte[] value, long cacheTtlMillis) {
+    public synchronized boolean putIfAbsent(byte[] cacheKey, byte[] value, long cacheTtlMillis) {
         Entry existing = values.get(new Key(cacheKey));
         if (existing != null && !existing.isExpired()) {
             return false;
@@ -243,35 +258,19 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
         return true;
     }
 
-    public long version(byte[] versionKey) {
+    public synchronized long version(byte[] versionKey) {
         VersionEntry entry = versions.get(new Key(versionKey));
         return entry == null || entry.isExpired() ? 0L : entry.version;
     }
 
-    public int count(String counterName) {
+    public synchronized int count(String counterName) {
         AtomicInteger counter = counters.get(counterName);
         return counter == null ? 0 : counter.get();
     }
 
-    public int markerCount(byte[] writeMarkerKey) {
+    public synchronized int markerCount(byte[] writeMarkerKey) {
         MarkerEntry marker = markers.get(new Key(writeMarkerKey));
         return marker == null || marker.isExpired(System.currentTimeMillis()) ? 0 : marker.owners.size();
-    }
-
-    private void cleanupOwner(Key markerKey, String ownerId, long nowMillis, long writeMarkerKeyTtlMillis, CasPutMode mode) {
-        if (mode == CasPutMode.READ_LOAD || ownerId == null) {
-            return;
-        }
-        MarkerEntry marker = markers.get(markerKey);
-        if (marker == null) {
-            return;
-        }
-        marker.owners.remove(ownerId);
-        if (marker.owners.isEmpty()) {
-            markers.remove(markerKey);
-        } else {
-            marker.refresh(nowMillis, writeMarkerKeyTtlMillis);
-        }
     }
 
     private static final class Entry {
@@ -314,12 +313,12 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
         }
 
         private void removeExpired(long nowMillis, long timeoutMillis) {
+            if (isExpired(nowMillis)) {
+                owners.clear();
+                return;
+            }
             long expireBefore = nowMillis - timeoutMillis;
             owners.entrySet().removeIf(entry -> entry.getValue() < expireBefore);
-        }
-
-        private boolean hasEffectiveOwners(long nowMillis) {
-            return !owners.isEmpty() && !isExpired(nowMillis);
         }
 
         private boolean isExpired(long nowMillis) {

@@ -1,6 +1,24 @@
 # JetCache Enhancer Project
+<!-- Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE. -->
 
-JetCache Enhancer Project provides extension modules for JetCache 2.7.7, focused on Redis remote cache consistency and controlled cache warm-up/refresh workflows.
+[简体中文](README_zh.md) · **Source available, Claude processing restricted** · [License scope](LICENSE)
+
+A slow reader fetches A. A writer commits B and updates Redis. Can the reader still overwrite B with A? This JetCache extension checks whether the read snapshot is still valid before it writes a value back.
+
+[Illustrated walkthrough in Chinese](docs/stale-fill-zh.md) · [Protocol and limitations](backend/jetcache-redis-consistency-enhancer/README.md)
+
+Reproduce the race from the repository root with JDK 17, Maven and Docker. The script creates and removes a disposable Redis instance.
+
+```sh
+./scripts/test-with-redis.sh '-Dtest=TransactionReviewTest#compareStaleFill' -Dsurefire.failIfNoSpecifiedTests=false test
+```
+
+| JetCache 2.7.7 area type | Slow read | Database | Redis after fill | Next read |
+|---|---|---|---|---|
+| `redis.lettuce` | A | B | A | A |
+| `redis.consistency` | A | B | B | B |
+
+The test fixes one interleaving. It does not measure incidence, throughput or latency.
 
 The project currently contains two user-facing capabilities:
 
@@ -16,7 +34,6 @@ backend/
   jetcache-enhancer-redis-common/          Shared Redis script and lease abstractions
   jetcache-redis-consistency-enhancer/     redis.consistency remote cache implementation
   jetcache-cached-auto-refresh/            Fixed-argument @Cached auto refresh module
-frontend/                                  Reserved for future UI/management features
 ```
 
 ## Modules
@@ -28,7 +45,7 @@ Adds the JetCache remote cache type `redis.consistency`.
 Main behaviors:
 
 - `@Cached` miss reads a Redis version/write-marker snapshot before loading, then writes back only when the snapshot is still safe.
-- `@CacheUpdate` opens a write scope before the business method, then performs CAS put after the method and transaction succeed.
+- `@CacheUpdate` opens a write scope before the business method, then uses CAS after commit. If a Spring transaction is still active, it schedules invalidation on commit.
 - Concurrent writes are handled conservatively: when write concurrency is detected, the cache value is deleted instead of risking an incorrect put.
 - `@CacheInvalidate` deletes the cache value and advances the version after the business method and transaction succeed.
 - Direct `put` also enters the version/write-marker protocol.
@@ -84,7 +101,7 @@ Use the modules you need. For write-after consistency:
 <dependency>
     <groupId>com.qingteng.cacheenhance</groupId>
     <artifactId>jetcache-redis-consistency-enhancer</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.2.0-SNAPSHOT</version>
 </dependency>
 ```
 
@@ -94,15 +111,14 @@ For fixed-argument auto refresh:
 <dependency>
     <groupId>com.qingteng.cacheenhance</groupId>
     <artifactId>jetcache-cached-auto-refresh</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.2.0-SNAPSHOT</version>
 </dependency>
 ```
 
 If consuming from source before publishing artifacts, install the modules locally:
 
 ```bash
-cd backend/JetCacheEnhancerProject
-mvn install
+./scripts/test-with-redis.sh install
 ```
 
 ### Enable `redis.consistency`
@@ -213,11 +229,10 @@ public class UserRefreshArgs {
 Run all module tests:
 
 ```bash
-cd backend/JetCacheEnhancerProject
-mvn test
+./scripts/test-with-redis.sh clean verify
 ```
 
-Run tests with a real Redis instance:
+Alternatively, use a dedicated test Redis. Running Maven directly defaults to localhost on port 6379 when the URI is unset.
 
 ```bash
 cd backend/JetCacheEnhancerProject
@@ -237,7 +252,9 @@ The integration tests cover:
 
 ## Consistency Boundaries
 
-The consistency enhancer improves cache correctness under the documented protocol, but it is not a distributed transaction system.
+When entering the loader proxy inside an active imperative Spring transaction, computeIfAbsent and loader-backed get/getAll bypass cache hits and shared loads. Raw GET still reads the cache. Writes and removes normally schedule invalidation on commit. If the transaction was suspended and resumed, an additional immediate invalidation covers an independent commit. Account for additional database reads.
+
+There is still a window between database commit and Redis execution. Keep version keys alive beyond the longest operation and protect them from eviction and recreation. Redis failure and process crashes require external recovery.
 
 The consistency guarantee assumes:
 
@@ -259,4 +276,6 @@ This project is currently a source-level implementation targeting JetCache `2.7.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Beginning with `0.2.0-SNAPSHOT`, [CacheEnhance Source-Available License 1.0](LICENSE) covers the new licensable material and the distribution as a whole to the extent of the licensors’ rights. Commercial use, modification and redistribution are permitted subject to the conditions. Sections 3 and 4 restrict processing by Anthropic Claude, including Claude Code, APIs, IDEs and intermediaries, and set redistribution requirements.
+
+The [459a76c baseline](https://github.com/chang20170705/cacheEnhance/tree/459a76cda389880cc1cda7f232fdfe3789f7b88e) remains available under [Apache-2.0](LICENSES/Apache-2.0.txt). Third-party components retain their respective licenses.

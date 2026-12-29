@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.integration;
 
 import com.alicp.jetcache.Cache;
@@ -934,6 +935,15 @@ class RedisAnnotationTimingMatrixIntegrationTest {
             arrive(casPutStep(CasPutMode.WRITE_UPDATE));
             return delegate.deleteAndEndWrite(cacheKey, writeMarkerKey, ownerId, nowMillis, writeMarkerTimeoutMillis,
                     writeMarkerKeyTtlMillis);
+        }
+
+        @Override
+        public boolean invalidateAndEndWrite(byte[] cacheKey, byte[] versionKey, byte[] writeMarkerKey, String ownerId,
+                                             long versionTtlMillis, long nowMillis, long writeMarkerTimeoutMillis,
+                                             long writeMarkerKeyTtlMillis) {
+            arrive(casPutStep(CasPutMode.WRITE_UPDATE));
+            return delegate.invalidateAndEndWrite(cacheKey, versionKey, writeMarkerKey, ownerId, versionTtlMillis,
+                    nowMillis, writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis);
         }
 
         @Override

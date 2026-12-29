@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.core;
 
 import com.alicp.jetcache.Cache;
@@ -23,6 +24,47 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ConsistentRedisCacheTest {
+
+    @Test
+    void resultValidationIgnoresOtherParametersAndQuotedStrings() {
+        assertFalse(ConsistencyCacheOperationService.containsResultReference("#resultId"));
+        assertFalse(ConsistencyCacheOperationService.containsResultReference("'#result' + #id"));
+        assertTrue(ConsistencyCacheOperationService.containsResultReference("#result.id"));
+        assertTrue(ConsistencyCacheOperationService.containsResultReference("#x != null && #result"));
+    }
+
+    @Test
+    void writeScopeDoesNotApplyToAnotherCacheWithSameKey() {
+        InMemoryConsistencyRedisExecutor executor = new InMemoryConsistencyRedisExecutor();
+        ConsistentRedisCache<String, String> a = TestCacheFactory.newCache(executor);
+        ConsistentRedisCache<String, String> b = TestCacheFactory.newCache(executor, cfg -> cfg.setKeyPrefix("b:"));
+        VersionContext writer = a.beginWriteUpdate("id", 0, null);
+        try {
+            assertTrue(b.PUT("id", "other").isSuccess());
+            assertEquals(1, executor.markerCount(a.writeMarkerKey("id")));
+            assertTrue(a.PUT("id", "first").isSuccess());
+            assertEquals("other", b.get("id"));
+            assertEquals("first", a.get("id"));
+        } finally {
+            a.endWriteUpdate(writer);
+            ConsistencyCacheContext.pop(writer);
+        }
+        assertEquals(0, executor.markerCount(a.writeMarkerKey("id")));
+    }
+
+    @Test
+    void failedInitialReadCannotDowngradeToDirectWrite() {
+        InMemoryConsistencyRedisExecutor executor = new InMemoryConsistencyRedisExecutor() {
+            @Override
+            public byte[] get(byte[] key) {
+                throw new IllegalStateException("unavailable");
+            }
+        };
+        ConsistentRedisCache<String, String> cache = TestCacheFactory.newCache(executor);
+        assertEquals("db", client(cache).computeIfAbsent("k", key -> "db"));
+        assertEquals(0, executor.count("casPut:DIRECT_PUT"));
+        assertEquals(0, executor.count("casPut:READ_LOAD"));
+    }
 
     @AfterEach
     void tearDown() {
@@ -252,7 +294,7 @@ class ConsistentRedisCacheTest {
         }
 
         assertEquals(0, executor.count("casPut:WRITE_UPDATE"));
-        assertEquals(1, executor.count("deleteAndEndWrite"));
+        assertEquals(1, executor.count("invalidateAndEndWrite"));
         assertFalse(cache.GET("user:1").isSuccess());
         assertEquals(1, executor.markerCount(cache.writeMarkerKey("user:1")));
     }

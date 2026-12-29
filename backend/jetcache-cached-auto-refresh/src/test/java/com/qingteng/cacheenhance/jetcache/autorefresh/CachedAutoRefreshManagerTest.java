@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.autorefresh;
 
 import com.alicp.jetcache.AbstractCache;
@@ -35,6 +36,45 @@ class CachedAutoRefreshManagerTest {
 
         assertEquals(0, target.calls.get());
         manager.destroy();
+    }
+
+    @Test
+    void missingKeyStillLoadsOnNativeRedis() throws Exception {
+        CachedAutoRefreshManager manager = manager();
+        try {
+            Target target = new Target();
+            SuccessfulRemoveCache cache = new SuccessfulRemoveCache() {
+                @Override protected CacheResult do_REMOVE(Object key) {
+                    return new CacheResult(CacheResultCode.NOT_EXISTS, null);
+                }
+            };
+            AutoRefreshTaskDefinition task = definition(cache, target);
+            manager.refreshOne(task, task.getEntries().get(0));
+            assertEquals(1, target.calls.get());
+        } finally {
+            manager.destroy();
+        }
+    }
+
+    @Test
+    void equivalentArgumentArraysShareAnInFlightKey() throws Exception {
+        CachedAutoRefreshManager manager = manager();
+        try {
+            Target target = new Target();
+            AutoRefreshTaskDefinition task = definition(new SuccessfulRemoveCache(), target);
+            AutoRefreshTaskEntry first = new AutoRefreshTaskEntry(new Object[]{"u1"}, new Object[]{"u1"});
+            AutoRefreshTaskEntry second = new AutoRefreshTaskEntry(new Object[]{"u1"}, new Object[]{"u1"});
+            target.onLoad = () -> {
+                target.onLoad = null;
+                manager.refreshOne(task, second);
+            };
+            manager.refreshOne(task, first);
+            assertEquals(1, target.calls.get());
+            manager.refreshOne(task, second);
+            assertEquals(2, target.calls.get());
+        } finally {
+            manager.destroy();
+        }
     }
 
     @Test

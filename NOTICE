@@ -1,0 +1,13 @@
+CacheEnhance 0.2.0-SNAPSHOT
+
+Source available. The new license restricts processing by Anthropic Claude.
+See LICENSE, particularly sections 1 and 3.
+
+Based on CacheEnhance at commit 459a76cda389880cc1cda7f232fdfe3789f7b88e
+https://github.com/chang20170705/cacheEnhance/tree/459a76cda389880cc1cda7f232fdfe3789f7b88e
+The previously published material remains licensed under the Apache License,
+Version 2.0. The original text is included in LICENSES/Apache-2.0.txt.
+
+This distribution changes Redis write and read handling, Spring transaction
+integration, automatic refresh, build configuration, documentation and tests.
+JetCache and other third-party dependencies retain their original licenses.

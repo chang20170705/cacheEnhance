@@ -1,4 +1,5 @@
 # jetcache-redis-consistency-enhancer
+<!-- Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE. -->
 
 本模块为 JetCache 2.7.7 新增 Redis remote cache 类型 `redis.consistency`，用于增强并发读写下的写后一致性。
 
@@ -61,6 +62,14 @@ public class UserService {
     }
 }
 ```
+
+## 事务、并发与失败处理
+
+- 建议 `@EnableMethodCache(order = 0)` 和 `@EnableTransactionManagement(order = 100)`，读写注解经 Spring 代理调用。仅覆盖同线程、开启事务同步的 Spring 命令式事务。
+- 进入增强加载代理时已有事务，`computeIfAbsent` 及带 loader 的 `LoadingCache.get/getAll` 直接执行 loader。包括只读事务在内，均跳过缓存命中、回填和防击穿的同键结果共享。底层 `GET` 仍查询 Redis。
+- 事务已完成时，正常更新按版本和 owner 执行 CAS。最终 `PUT` 或 `REMOVE` 时若仍有事务，先注册完成回调。此时成功表示已安排失效。提交或状态未知时删除缓存并推进版本，回滚时仅清理本次写标记。检测到调用期间事务挂起又恢复时，还会立即失效一次，避免独立事务提交后旧值继续命中。
+- 嵌套加载按缓存、键和调用层级隔离。命中与失败不能覆盖外层快照。快照或版本丢失时拒绝回填。写入冲突、写标记超时或更新编码异常时，尝试推进版本并删除缓存。
+- 版本键的生存期应超过最长读写时间。淘汰并重建同号版本会使旧快照无法区分新旧状态。写标记超时应覆盖最长写事务。数据库提交后 Redis 故障或进程退出仍需可靠的补偿机制。
 
 ## 约束
 

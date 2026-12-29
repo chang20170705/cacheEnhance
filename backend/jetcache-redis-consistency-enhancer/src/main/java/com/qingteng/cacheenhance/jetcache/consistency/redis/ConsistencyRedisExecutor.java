@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.redis;
 
 /**
@@ -60,6 +61,25 @@ public interface ConsistencyRedisExecutor {
                               long nowMillis,
                               long writeMarkerTimeoutMillis,
                               long writeMarkerKeyTtlMillis);
+
+    /**
+     * Discards an untrusted update and invalidates reads started before the commit, even
+     * when the owner's marker expired. Older executors keep the marker until invalidation
+     * completes. Redis implementations can perform both steps in one script.
+     */
+    default boolean invalidateAndEndWrite(byte[] cacheKey,
+                                          byte[] versionKey,
+                                          byte[] writeMarkerKey,
+                                          String ownerId,
+                                          long versionTtlMillis,
+                                          long nowMillis,
+                                          long writeMarkerTimeoutMillis,
+                                          long writeMarkerKeyTtlMillis) {
+        boolean invalidated = invalidate(cacheKey, versionKey, writeMarkerKey, versionTtlMillis, nowMillis,
+                writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis);
+        boolean ended = endWrite(writeMarkerKey, ownerId, nowMillis, writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis);
+        return invalidated && ended;
+    }
 
     boolean invalidate(byte[] cacheKey,
                        byte[] versionKey,

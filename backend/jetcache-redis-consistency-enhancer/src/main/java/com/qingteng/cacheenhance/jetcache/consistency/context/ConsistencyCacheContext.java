@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.context;
 
 import java.util.ArrayDeque;
@@ -5,31 +6,26 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 
 public final class ConsistencyCacheContext {
 
-    private static final ThreadLocal<Map<Object, Deque<VersionContext>>> CONTEXT =
-            ThreadLocal.withInitial(HashMap::new);
+    private static final ThreadLocal<Deque<VersionContext>> CONTEXT = new ThreadLocal<>();
     private static final ThreadLocal<Deque<CacheUpdateInvocation>> CACHE_UPDATE_INVOCATIONS =
-            ThreadLocal.withInitial(ArrayDeque::new);
+            new ThreadLocal<>();
 
     private ConsistencyCacheContext() {
     }
 
     public static VersionContext push(Object key, long version, ConsistencyOperationType operationType) {
         VersionContext context = new VersionContext(key, version, operationType);
-        CONTEXT.get().computeIfAbsent(key, ignored -> new ArrayDeque<>()).push(context);
-        return context;
+        return push(context);
     }
 
     public static VersionContext push(Object key, long version, ConsistencyOperationType operationType, String ownerId) {
         VersionContext context = new VersionContext(key, version, operationType, ownerId);
-        CONTEXT.get().computeIfAbsent(key, ignored -> new ArrayDeque<>()).push(context);
-        return context;
+        return push(context);
     }
 
     public static VersionContext push(Object key,
@@ -39,33 +35,41 @@ public final class ConsistencyCacheContext {
                                       boolean writeStartedWithActiveMarker) {
         VersionContext context = new VersionContext(key, version, operationType, ownerId,
                 writeStartedWithActiveMarker);
-        CONTEXT.get().computeIfAbsent(key, ignored -> new ArrayDeque<>()).push(context);
+        return push(context);
+    }
+
+    public static VersionContext push(VersionContext context) {
+        Deque<VersionContext> stack = CONTEXT.get();
+        if (stack == null) {
+            stack = new ArrayDeque<>();
+            CONTEXT.set(stack);
+        }
+        stack.push(context);
         return context;
     }
 
     public static VersionContext peek(Object key) {
-        Deque<VersionContext> stack = CONTEXT.get().get(key);
-        return stack == null || stack.isEmpty() ? null : stack.peek();
+        return peek(null, key);
+    }
+
+    public static VersionContext peek(Object cache, Object key) {
+        Deque<VersionContext> stack = CONTEXT.get();
+        if (stack != null) {
+            for (VersionContext candidate : stack) {
+                if (candidate.matches(cache, key)) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
     }
 
     public static void pop(VersionContext expected) {
         Objects.requireNonNull(expected, "expected");
-        Map<Object, Deque<VersionContext>> byKey = CONTEXT.get();
-        Deque<VersionContext> stack = byKey.get(expected.getKey());
-        if (stack == null || stack.isEmpty()) {
-            cleanupIfEmpty(byKey);
-            return;
+        Deque<VersionContext> stack = CONTEXT.get();
+        if (stack != null && stack.remove(expected) && stack.isEmpty()) {
+            CONTEXT.remove();
         }
-        VersionContext current = stack.peek();
-        if (current == expected) {
-            stack.pop();
-        } else {
-            stack.remove(expected);
-        }
-        if (stack.isEmpty()) {
-            byKey.remove(expected.getKey());
-        }
-        cleanupIfEmpty(byKey);
     }
 
     public static void clear() {
@@ -74,7 +78,7 @@ public final class ConsistencyCacheContext {
     }
 
     public static boolean isEmpty() {
-        return CONTEXT.get().isEmpty() && CACHE_UPDATE_INVOCATIONS.get().isEmpty();
+        return CONTEXT.get() == null && CACHE_UPDATE_INVOCATIONS.get() == null;
     }
 
     public static ExpectedUpdate expectedUpdate(Object cache, Object key) {
@@ -82,52 +86,46 @@ public final class ConsistencyCacheContext {
     }
 
     public static CacheUpdateInvocation pushCacheUpdateInvocation(Collection<ExpectedUpdate> expectedUpdates) {
-        CacheUpdateInvocation invocation = new CacheUpdateInvocation(expectedUpdates);
-        CACHE_UPDATE_INVOCATIONS.get().push(invocation);
+        return pushCacheUpdateInvocation(null, expectedUpdates);
+    }
+
+    public static CacheUpdateInvocation pushCacheUpdateInvocation(Object target, Collection<ExpectedUpdate> expectedUpdates) {
+        CacheUpdateInvocation invocation = new CacheUpdateInvocation(target, expectedUpdates);
+        Deque<CacheUpdateInvocation> stack = CACHE_UPDATE_INVOCATIONS.get();
+        if (stack == null) {
+            stack = new ArrayDeque<>();
+            CACHE_UPDATE_INVOCATIONS.set(stack);
+        }
+        stack.push(invocation);
         return invocation;
     }
 
     public static void popCacheUpdateInvocation(CacheUpdateInvocation expected) {
         Objects.requireNonNull(expected, "expected");
         Deque<CacheUpdateInvocation> stack = CACHE_UPDATE_INVOCATIONS.get();
-        if (stack.isEmpty()) {
-            cleanupUpdateInvocationsIfEmpty(stack);
-            return;
+        if (stack != null && stack.remove(expected) && stack.isEmpty()) {
+            CACHE_UPDATE_INVOCATIONS.remove();
         }
-        CacheUpdateInvocation current = stack.peek();
-        if (current == expected) {
-            stack.pop();
-        } else {
-            stack.remove(expected);
-        }
-        cleanupUpdateInvocationsIfEmpty(stack);
     }
 
     public static CacheUpdateInvocation currentCacheUpdateInvocation(Object cache) {
-        for (CacheUpdateInvocation invocation : CACHE_UPDATE_INVOCATIONS.get()) {
-            if (invocation.containsCache(cache)) {
-                return invocation;
+        Deque<CacheUpdateInvocation> stack = CACHE_UPDATE_INVOCATIONS.get();
+        if (stack != null) {
+            for (CacheUpdateInvocation invocation : stack) {
+                if (invocation.containsCache(cache)) {
+                    return invocation;
+                }
             }
         }
         return null;
     }
 
-    private static void cleanupIfEmpty(Map<Object, Deque<VersionContext>> byKey) {
-        if (byKey.isEmpty()) {
-            CONTEXT.remove();
-        }
-    }
-
-    private static void cleanupUpdateInvocationsIfEmpty(Deque<CacheUpdateInvocation> stack) {
-        if (stack.isEmpty()) {
-            CACHE_UPDATE_INVOCATIONS.remove();
-        }
-    }
-
     public static final class CacheUpdateInvocation {
+        private final Object target;
         private final List<ExpectedUpdate> expectedUpdates;
 
-        private CacheUpdateInvocation(Collection<ExpectedUpdate> expectedUpdates) {
+        private CacheUpdateInvocation(Object target, Collection<ExpectedUpdate> expectedUpdates) {
+            this.target = target;
             if (expectedUpdates == null || expectedUpdates.isEmpty()) {
                 this.expectedUpdates = Collections.emptyList();
             } else {
@@ -136,6 +134,9 @@ public final class ConsistencyCacheContext {
         }
 
         public boolean containsCache(Object cache) {
+            if (target == cache && target != null) {
+                return true;
+            }
             for (ExpectedUpdate expectedUpdate : expectedUpdates) {
                 if (expectedUpdate.cache == cache) {
                     return true;

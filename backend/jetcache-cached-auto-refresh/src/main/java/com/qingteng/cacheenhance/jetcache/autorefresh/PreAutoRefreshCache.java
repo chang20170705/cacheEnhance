@@ -1,7 +1,9 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.autorefresh;
 
 import com.alicp.jetcache.Cache;
 import com.alicp.jetcache.CacheResult;
+import com.alicp.jetcache.CacheResultCode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.util.ReflectionUtils;
@@ -14,10 +16,17 @@ public class PreAutoRefreshCache {
 
     public void refresh(AutoRefreshTaskDefinition definition, AutoRefreshTaskEntry entry) {
         Cache cache = definition.getCache();
-        CacheResult removeResult = cache.REMOVE(entry.getCacheKey());
-        if (!removeResult.isSuccess()) {
-            logger.warn("cached auto refresh remove failed, taskId={}, cacheKey={}, result={}",
-                    definition.getTaskId(), entry.getCacheKey(), removeResult.getResultCode());
+        try {
+            CacheResult removeResult = cache.REMOVE(entry.getCacheKey());
+            // Native JetCache Redis returns NOT_EXISTS when the key has already expired.
+            if (!removeResult.isSuccess() && removeResult.getResultCode() != CacheResultCode.NOT_EXISTS) {
+                logger.warn("cached auto refresh remove failed, taskId={}, cacheKey={}, result={}",
+                        definition.getTaskId(), entry.getCacheKey(), removeResult.getResultCode());
+                return;
+            }
+        } catch (Exception e) {
+            logger.warn("cached auto refresh remove failed, taskId={}, cacheKey={}",
+                    definition.getTaskId(), entry.getCacheKey(), e);
             return;
         }
         try {

@@ -1,0 +1,426 @@
+package com.qingteng.cacheenhance.jetcache.consistency.transaction;
+
+import com.alicp.jetcache.CacheGetResult;
+import com.alicp.jetcache.CacheManager;
+import com.alicp.jetcache.CacheResultCode;
+import com.alicp.jetcache.anno.CacheInvalidate;
+import com.alicp.jetcache.anno.CacheUpdate;
+import com.alicp.jetcache.anno.Cached;
+import com.alicp.jetcache.anno.config.EnableMethodCache;
+import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.annotation.EnableTransactionManagement;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@SpringBootTest(classes = TransactionReviewTest.Config.class, properties = {
+        "jetcache.remote.default.type=redis.consistency",
+        "jetcache.remote.default.uri=${JETCACHE_REDIS_URI:redis://127.0.0.1:6379/0}",
+        "jetcache.remote.default.keyPrefix=review:",
+        "jetcache.remote.default.expireAfterWriteInMillis=60000",
+        "jetcache.remote.default.valueEncoder=JAVA",
+        "jetcache.remote.default.valueDecoder=JAVA",
+        "jetcache.remote.default.keyConvertor=FASTJSON2",
+        "jetcache.remote.default.poolConfig.maxTotal=4",
+        "jetcache.remote.plain.type=redis.lettuce",
+        "jetcache.remote.plain.uri=${JETCACHE_REDIS_URI:redis://127.0.0.1:6379/0}",
+        "jetcache.remote.plain.keyPrefix=control:",
+        "jetcache.remote.plain.expireAfterWriteInMillis=60000",
+        "jetcache.remote.plain.valueEncoder=JAVA",
+        "jetcache.remote.plain.valueDecoder=JAVA",
+        "jetcache.remote.plain.keyConvertor=FASTJSON2",
+        "jetcache.remote.plain.poolConfig.maxTotal=4"
+})
+class TransactionReviewTest {
+    private static final String USER_CACHE = "review-user:";
+
+    @Configuration
+    @EnableAutoConfiguration
+    @EnableMethodCache(basePackages = "com.qingteng.cacheenhance.jetcache.consistency.transaction", order = 0)
+    @EnableTransactionManagement(order = 100)
+    static class Config {
+        @Bean
+        JdbcDataSource ds() {
+            JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:review;DB_CLOSE_DELAY=-1");
+            return ds;
+        }
+
+        @Bean
+        JdbcTemplate db(JdbcDataSource ds) {
+            return new JdbcTemplate(ds);
+        }
+
+        @Bean
+        DataSourceTransactionManager transactionManager(JdbcDataSource ds) {
+            return new DataSourceTransactionManager(ds);
+        }
+
+        @Bean
+        Query query() {
+            return new Query();
+        }
+
+        @Bean
+        Writer writer() {
+            return new Writer();
+        }
+    }
+
+    @Autowired
+    private JdbcTemplate db;
+    @Autowired
+    private Query query;
+    @Autowired
+    private Writer writer;
+    @Autowired
+    private CacheManager cacheManager;
+    @Autowired
+    private DataSourceTransactionManager tx;
+
+    public static class Query {
+        @Autowired
+        private JdbcTemplate db;
+
+        @Cached(name = USER_CACHE, key = "#id", expire = 60)
+        public String read(String id) {
+            return select(db, id);
+        }
+
+        @Cached(name = "review-dto:", key = "#id", expire = 60)
+        public Object readDto(String id) {
+            return select(db, id);
+        }
+
+        @Cached(area = "plain", name = "review-nested:", key = "#id", expire = 60)
+        public String readPlain(String id, Runnable afterSelect) {
+            return readWithHook(id, afterSelect);
+        }
+
+        @Cached(name = "review-nested:", key = "#id", expire = 60)
+        public String readWithHook(String id, Runnable afterSelect) {
+            String snapshot = select(db, id);
+            afterSelect.run();
+            return snapshot;
+        }
+    }
+
+    // Deliberately not Serializable, so the JAVA encoder fails after the database commits.
+    public static class PlainDto {
+        public final String text;
+
+        PlainDto(String text) {
+            this.text = text;
+        }
+    }
+
+    public static class Writer {
+        @Autowired
+        private JdbcTemplate db;
+        @Autowired
+        private Query query;
+
+        private void change(String id) {
+            assertTrue(TransactionSynchronizationManager.isActualTransactionActive());
+            assertEquals(1, db.update("update items set label='B' where id=?", id));
+        }
+
+        @CacheUpdate(name = USER_CACHE, key = "#id", value = "#result")
+        @Transactional
+        public String nestedThenRollback(String id) {
+            change(id);
+            assertEquals("B", query.read(id));
+            throw new IllegalStateException("force rollback");
+        }
+
+        @CacheUpdate(name = USER_CACHE, key = "#id", value = "#result")
+        @Transactional
+        public String changeAndReturn(String id) {
+            change(id);
+            return select(db, id);
+        }
+
+        @CacheInvalidate(name = USER_CACHE, key = "#id")
+        @Transactional
+        public void changeAndInvalidate(String id) {
+            change(id);
+        }
+
+        @CacheUpdate(name = USER_CACHE, key = "#id", value = "#result")
+        @Transactional(propagation = Propagation.REQUIRES_NEW)
+        public String updateInNewTransaction(String id) {
+            change(id);
+            return select(db, id);
+        }
+
+        @CacheInvalidate(name = USER_CACHE, key = "#id")
+        @Transactional(propagation = Propagation.REQUIRES_NEW)
+        public void invalidateInNewTransaction(String id) {
+            change(id);
+        }
+
+        @CacheUpdate(area = "plain", name = "review-nested:", key = "#id", value = "#result")
+        @Transactional
+        public String updatePlain(String id) {
+            return updateNested(id);
+        }
+
+        @CacheUpdate(name = "review-nested:", key = "#id", value = "#result")
+        @Transactional
+        public String updateNested(String id) {
+            change(id);
+            return select(db, id);
+        }
+
+        @CacheUpdate(name = "review-dto:", key = "#id", value = "#result")
+        @Transactional
+        public Object changeAndEncode(String id) {
+            change(id);
+            return new PlainDto(select(db, id));
+        }
+    }
+
+    private static String select(JdbcTemplate db, String id) {
+        return db.queryForObject("select label from items where id=?", String.class, id);
+    }
+
+    private String seed() {
+        String id = UUID.randomUUID().toString();
+        db.execute("create table if not exists items(id varchar(64) primary key,label varchar(32))");
+        assertEquals(1, db.update("insert into items values(?, 'A')", id));
+        return id;
+    }
+
+    private String primeUser() {
+        String id = seed();
+        assertEquals("A", query.read(id));
+        assertEquals("A", sharedUser(id));
+        return id;
+    }
+
+    // Observe the shared cache from outside the transaction, without invoking a loader.
+    private String sharedUser(String id) {
+        try {
+            CacheGetResult<?> result = CompletableFuture.supplyAsync(() ->
+                    cacheManager.getCache(USER_CACHE).GET(id)).get(10, TimeUnit.SECONDS);
+            if (result.getResultCode() == CacheResultCode.NOT_EXISTS) {
+                return null;
+            }
+            assertEquals(CacheResultCode.SUCCESS, result.getResultCode(), "Redis GET failed");
+            return (String) result.getValue();
+        } catch (Exception ex) {
+            throw new AssertionError("Could not inspect Redis", ex);
+        }
+    }
+
+    private void assertCommittedAndReloadable(String id) {
+        assertEquals("B", select(db, id));
+        assertNull(sharedUser(id), "Outer commit must invalidate before the next read");
+        assertEquals("B", query.read(id));
+        assertEquals("B", sharedUser(id), "A fresh read must repopulate the cache");
+    }
+
+    @Test
+    void committedUpdateIsVisible() {
+        String id = seed();
+        assertEquals("A", query.read(id));
+        assertEquals("B", writer.changeAndReturn(id));
+        assertEquals("B", select(db, id));
+        assertEquals("B", query.read(id));
+    }
+
+    @Test
+    void concurrentLoadWithoutNestedHitIsSafe() {
+        slowReader(false, false);
+    }
+
+    @Test
+    void concurrentLoadWithNestedHitMustBeSafe() {
+        slowReader(true, false);
+    }
+
+    @Test
+    void concurrentLoadWithSameCacheGetMustBeSafe() {
+        slowReader(false, true);
+    }
+
+    @Test
+    void compareStaleFill() {
+        // Same DB, Redis, annotations and interleaving. Only the cache area changes.
+        assertEquals("A", replaySlowReader(true, false, false));
+        assertEquals("B", replaySlowReader(false, false, false));
+    }
+
+    private void slowReader(boolean nested, boolean recheck) {
+        assertEquals("B", replaySlowReader(false, nested, recheck));
+    }
+
+    private String replaySlowReader(boolean plain, boolean nested, boolean recheck) {
+        String area = plain ? "plain" : "default";
+        String id = seed();
+        if (nested) {
+            assertEquals("A", query.read(id)); // Prime a different cache with the same logical id.
+        }
+        Runnable commitWhileReaderIsPaused = () -> {
+            if (nested) {
+                assertEquals("A", query.read(id));
+            }
+            try {
+                String newValue = CompletableFuture.supplyAsync(() -> {
+                    String stored = plain ? writer.updatePlain(id) : writer.updateNested(id);
+                    // Keep verification on the writer thread, away from the reader's ThreadLocal.
+                    assertEquals("B", cacheManager.getCache(area, "review-nested:").get(id));
+                    return stored;
+                }).get(10, TimeUnit.SECONDS);
+                assertEquals("B", newValue);
+                assertEquals("B", select(db, id));
+                if (recheck) {
+                    assertEquals("B", cacheManager.getCache(area, "review-nested:").get(id));
+                }
+            } catch (Exception ex) {
+                throw new AssertionError(ex);
+            }
+        };
+        String first = plain ? query.readPlain(id, commitWhileReaderIsPaused)
+                : query.readWithHook(id, commitWhileReaderIsPaused);
+        assertEquals("A", first);
+        assertEquals("B", select(db, id));
+        Object redis = cacheManager.getCache(area, "review-nested:").get(id);
+        String next = plain ? query.readPlain(id, () -> {}) : query.readWithHook(id, () -> {});
+        assertEquals(redis, next);
+        System.out.printf("%s | slow read=%s | DB=B | Redis=%s | next read=%s%n",
+                plain ? "redis.lettuce" : "redis.consistency", first, redis, next);
+        return next;
+    }
+
+    @Test
+    void nestedReadMustNotPublishRollback() {
+        String id = seed();
+        IllegalStateException ex = assertThrows(IllegalStateException.class, () -> writer.nestedThenRollback(id));
+        assertEquals("force rollback", ex.getMessage());
+        assertEquals("A", select(db, id));
+        assertEquals("A", query.read(id), "After inner read and rollback, H2=A but next cached call differs");
+    }
+
+    @Test
+    void requiredJoiningOuterTxMustNotPublishRollback() {
+        String id = primeUser();
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            assertEquals("B", writer.changeAndReturn(id));
+            String visible = sharedUser(id);
+            assertTrue(visible == null || "A".equals(visible), "Exposed an uncommitted update");
+            status.setRollbackOnly();
+        });
+        assertEquals("A", select(db, id));
+        assertEquals("A", query.read(id), "After outer rollback, H2=A but next cached call differs");
+    }
+
+    @Test
+    void requiredJoiningOuterTxInvalidatesOnlyOnCommit() {
+        String id = primeUser();
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            assertEquals("B", writer.changeAndReturn(id));
+            String visible = sharedUser(id);
+            assertTrue(visible == null || "A".equals(visible), "Exposed an uncommitted update");
+        });
+        assertCommittedAndReloadable(id);
+    }
+
+    @Test
+    void invalidateJoiningOuterTxWaitsForCommit() {
+        String id = primeUser();
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            writer.changeAndInvalidate(id);
+            assertEquals("B", select(db, id));
+            assertEquals("A", sharedUser(id), "Invalidated before the outer transaction committed");
+        });
+        assertCommittedAndReloadable(id);
+    }
+
+    @Test
+    void invalidateJoiningOuterTxPreservesCacheOnRollback() {
+        String id = primeUser();
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            writer.changeAndInvalidate(id);
+            assertEquals("B", select(db, id));
+            assertEquals("A", sharedUser(id), "Invalidated before the outer transaction completed");
+            status.setRollbackOnly();
+        });
+        assertEquals("A", select(db, id));
+        assertEquals("A", sharedUser(id), "Rollback must discard the pending invalidation");
+    }
+
+    @Test
+    void requiresNewUpdateIsVisibleBeforeOuterRollbackAndSurvivesIt() {
+        String id = primeUser();
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            assertEquals("B", writer.updateInNewTransaction(id));
+            String cached = sharedUser(id);
+            assertTrue(cached == null || "B".equals(cached),
+                    "Independent commit left the old value visible to other readers");
+            status.setRollbackOnly();
+        });
+        assertEquals("B", select(db, id));
+        String cached = sharedUser(id);
+        assertTrue(cached == null || "B".equals(cached), "Outer rollback restored stale data");
+        assertEquals("B", query.read(id));
+    }
+
+    @Test
+    void requiresNewInvalidationIsVisibleBeforeOuterRollbackAndSurvivesIt() {
+        String id = primeUser();
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            writer.invalidateInNewTransaction(id);
+            assertNull(sharedUser(id), "Independent commit must invalidate immediately");
+            status.setRollbackOnly();
+        });
+        assertEquals("B", select(db, id));
+        assertNull(sharedUser(id), "Outer rollback must not undo the independent invalidation");
+        assertEquals("B", query.read(id));
+    }
+
+    @Test
+    void bareTransactionReadMustNotPublishUncommittedValue() {
+        String id = primeUser();
+        assertTrue(cacheManager.getCache(USER_CACHE).REMOVE(id).isSuccess());
+        assertNull(sharedUser(id));
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            // No @CacheUpdate marker exists to suppress this load.
+            assertEquals(1, db.update("update items set label='B' where id=?", id));
+            assertEquals("B", query.read(id));
+            assertNull(sharedUser(id), "An uncommitted loader result escaped to Redis");
+            status.setRollbackOnly();
+        });
+        assertEquals("A", select(db, id));
+        assertNull(sharedUser(id));
+        assertEquals("A", query.read(id));
+        assertEquals("A", sharedUser(id));
+    }
+
+    @Test
+    void failedEncodingMustNotLeaveStaleValue() {
+        String id = seed();
+        assertEquals("A", query.readDto(id));
+        assertEquals("B", ((PlainDto) writer.changeAndEncode(id)).text);
+        assertEquals("B", select(db, id));
+        assertEquals("B", query.readDto(id), "Write returned successfully and H2=B but next cached call differs");
+    }
+}

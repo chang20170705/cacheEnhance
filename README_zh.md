@@ -1,6 +1,24 @@
 # JetCache Enhancer Project
+<!-- Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE. -->
 
-JetCache Enhancer Project 是一组面向 JetCache 2.7.7 的增强模块，主要解决 Redis remote cache 在并发读写下的写后一致性问题，并提供固定入参的缓存自动刷新能力。
+[English](README.md) · **源码可见，限制 Claude 解析** · [许可范围](LICENSE)
+
+数据库和 Redis 都已经写入 B，一个先读到 A 的慢请求却把 Redis 改回了 A。这个组件给 JetCache 的回填增加一次版本检查，阻止这个旧值继续影响后来的请求。
+
+[图解与实验](docs/stale-fill-zh.md) · [事务和并发边界](backend/jetcache-redis-consistency-enhancer/README.md)
+
+在仓库根目录用 JDK 17、Maven 和 Docker 运行对照实验。脚本创建临时 Redis，退出时自动清理。
+
+```sh
+./scripts/test-with-redis.sh '-Dtest=TransactionReviewTest#compareStaleFill' -Dsurefire.failIfNoSpecifiedTests=false test
+```
+
+| JetCache 2.7.7 配置 | 原请求返回 | 数据库 | 回填后的 Redis | 下一次读 |
+|---|---|---|---|---|
+| `redis.lettuce` | A | B | A | A |
+| `redis.consistency` | A | B | B | B |
+
+该实验固定了一种并发顺序。它不测量故障概率、吞吐量或延迟。
 
 当前项目包含两个面向业务使用的能力：
 
@@ -16,7 +34,6 @@ backend/
   jetcache-enhancer-redis-common/          通用 Redis 脚本和租约抽象
   jetcache-redis-consistency-enhancer/     redis.consistency remote cache 实现
   jetcache-cached-auto-refresh/            固定入参 @Cached 自动刷新模块
-frontend/                                  预留给后续 UI/管理能力
 ```
 
 ## 模块说明
@@ -28,7 +45,7 @@ frontend/                                  预留给后续 UI/管理能力
 核心行为：
 
 - `@Cached miss` 回源前读取 Redis version/write marker 快照，回源后仅在快照仍安全时写入缓存。
-- `@CacheUpdate` 在业务方法执行前打开写作用域，业务方法和事务成功后执行 CAS put。
+- `@CacheUpdate` 在业务方法执行前打开写作用域，事务已提交时执行 CAS。仍处于外层事务时，在提交后失效。
 - 检测到并发写时采用保守策略：删除缓存，而不是冒险写入一个无法证明正确的值。
 - `@CacheInvalidate` 在业务方法和事务成功后删除缓存并推进 version。
 - 直接 `put` 也会进入 version/write-marker 协议。
@@ -84,7 +101,7 @@ Redis 通用基础能力。
 <dependency>
     <groupId>com.qingteng.cacheenhance</groupId>
     <artifactId>jetcache-redis-consistency-enhancer</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.2.0-SNAPSHOT</version>
 </dependency>
 ```
 
@@ -94,15 +111,14 @@ Redis 通用基础能力。
 <dependency>
     <groupId>com.qingteng.cacheenhance</groupId>
     <artifactId>jetcache-cached-auto-refresh</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.2.0-SNAPSHOT</version>
 </dependency>
 ```
 
 如果当前还未发布制品，可以先在本地安装：
 
 ```bash
-cd backend/JetCacheEnhancerProject
-mvn install
+./scripts/test-with-redis.sh install
 ```
 
 ### 启用 `redis.consistency`
@@ -213,11 +229,10 @@ public class UserRefreshArgs {
 执行全部模块测试：
 
 ```bash
-cd backend/JetCacheEnhancerProject
-mvn test
+./scripts/test-with-redis.sh clean verify
 ```
 
-使用真实 Redis 执行集成测试：
+也可以指定专用测试 Redis。直接运行 Maven 时测试会连接 Redis，未指定 URI 时默认使用本机 6379 端口。
 
 ```bash
 cd backend/JetCacheEnhancerProject
@@ -237,7 +252,9 @@ env \
 
 ## 一致性边界
 
-一致性增强用于提升缓存协议下的正确性，但它不是分布式事务。
+在进入加载代理时已有 Spring 同步事务的情况下，`computeIfAbsent` 及配置了 loader 的 `LoadingCache.get/getAll` 直接回源，跳过缓存和同键共享加载。事务内的写入及删除通常推迟到提交后执行失效。若事务发生挂起与恢复，组件还会立即失效一次，以覆盖独立提交。原始 `GET` 只查询缓存。请评估额外的数据库读取量。
+
+数据库提交与 Redis 脚本之间仍有窗口。版本键的有效期须覆盖最长在途操作，避免淘汰或重建后版本号重复。Redis 故障与进程崩溃需要业务另行补偿。
 
 一致性承诺依赖以下前提：
 
@@ -257,6 +274,8 @@ env \
 
 当前项目是面向 JetCache `2.7.7`、Java 8、Spring Boot 2.x 自动配置风格的源码实现。正式稳定发布前，API 和配置项仍可能调整。
 
-## License
+## 授权
 
-Apache License 2.0。详见 [LICENSE](LICENSE)。
+从 `0.2.0-SNAPSHOT` 起，新增且有权授权的内容及相应发行整体采用 [CacheEnhance 源码可见许可](LICENSE)。允许使用、修改、商用和再分发，须遵守第 3、4 节。禁止将受限内容交给 Anthropic Claude 读取、解析、索引或审查，也涵盖 Claude Code、API、IDE、代理和第三方转交。
+
+[历史版本 459a76c](https://github.com/chang20170705/cacheEnhance/tree/459a76cda389880cc1cda7f232fdfe3789f7b88e) 已授予的 [Apache-2.0](LICENSES/Apache-2.0.txt) 权利继续有效。第三方材料沿用各自许可。完整条款以英文 LICENSE 为准。

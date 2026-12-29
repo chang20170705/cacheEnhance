@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.integration;
 
 import com.qingteng.cacheenhance.jetcache.consistency.redis.CasPutMode;
@@ -21,7 +22,9 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RedisLuaIntegrationTest {
@@ -127,6 +130,43 @@ class RedisLuaIntegrationTest {
     }
 
     @Test
+    @DisplayName("版本零快照对应的版本键丢失后，旧读不再拥有回填资格")
+    void missingVersionDoesNotMatchInitialSnapshot() {
+        byte[] cacheKey = key("missing-version:value");
+        byte[] versionKey = key("missing-version:version");
+        byte[] markerKey = key("missing-version:marker");
+        ReadSnapshot reader = executor.readSnapshot(versionKey, markerKey, 90_000, now(), 60_000, 90_000);
+        assertEquals(0L, reader.getVersion());
+        commands.del(versionKey);
+
+        assertEquals(CasPutOutcome.VERSION_CONFLICT,
+                executor.casPut(cacheKey, versionKey, markerKey, reader.getVersion(), null, bytes("old"),
+                        60_000, 90_000, now(), 60_000, 90_000, CasPutMode.READ_LOAD));
+        assertNull(commands.get(cacheKey));
+        assertNull(commands.get(versionKey));
+    }
+
+    @Test
+    @DisplayName("切换到永久缓存时，清除版本键已有的过期时间")
+    void permanentWriteClearsPreviousExpiry() {
+        byte[] cacheKey = key("permanent:value");
+        byte[] versionKey = key("permanent:version");
+        byte[] markerKey = key("permanent:marker");
+        String owner = "permanent-writer";
+        try {
+            WriteSnapshot writer = executor.beginWrite(versionKey, markerKey, owner, now(), 60_000, 90_000, 90_000);
+            assertTrue(commands.pttl(versionKey) > 0);
+            assertEquals(CasPutOutcome.SUCCESS,
+                    executor.casPut(cacheKey, versionKey, markerKey, writer.getVersion(), owner, bytes("new"),
+                            -1, -1, now(), 60_000, 90_000, CasPutMode.WRITE_UPDATE));
+            assertEquals(-1L, commands.pttl(cacheKey));
+            assertEquals(-1L, commands.pttl(versionKey));
+        } finally {
+            commands.del(cacheKey, versionKey, markerKey);
+        }
+    }
+
+    @Test
     @DisplayName("场景：Lua casPut READ_LOAD 不处理 writeMarker；方式：真实 Redis 存在 marker 但 version 匹配，校验 READ_LOAD 脚本只按 version CAS 写入")
     void casPutReadLoadOnlyChecksVersion() {
         byte[] cacheKey = key("read-load-version-only:value");
@@ -145,35 +185,107 @@ class RedisLuaIntegrationTest {
     }
 
     @Test
-    @DisplayName("场景：Lua writeMarker 多 owner 与超时恢复；方式：真实 Redis TIME 记录 score，等待 timeout 后校验过期 owner 被清理且 @Cached 可恢复写缓存")
-    void writeMarkerRemovesExpiredOwnersAndAllowsReadLoadAfterAllOwnersTimeout() throws Exception {
+    @DisplayName("逐一回拨写标记的时间，验证过期清理后恢复读回填")
+    void writeMarkerRemovesExpiredOwnersAndAllowsReadLoadAfterAllOwnersTimeout() {
         byte[] cacheKey = key("marker-timeout:value");
         byte[] versionKey = key("marker-timeout:version");
         byte[] markerKey = key("marker-timeout:marker");
 
-        WriteSnapshot oldWrite = executor.beginWrite(versionKey, markerKey, "dead-owner", 1L, 1_000, 2_000, 60_000);
-        Thread.sleep(400);
-        WriteSnapshot activeWrite = executor.beginWrite(versionKey, markerKey, "active-owner", 1L, 1_000, 2_000, 60_000);
+        WriteSnapshot oldWrite = executor.beginWrite(versionKey, markerKey, "dead-owner", 1L, 60_000, 90_000, 120_000);
+        WriteSnapshot activeWrite = executor.beginWrite(versionKey, markerKey, "active-owner", 1L, 60_000, 90_000, 120_000);
 
         assertEquals(1L, oldWrite.getVersion());
         assertFalse(oldWrite.isHadActiveWrite());
         assertEquals(2L, activeWrite.getVersion());
         assertTrue(activeWrite.isHadActiveWrite());
         assertEquals(2L, commands.zcard(markerKey));
-        Thread.sleep(700);
-        assertTrue(executor.hasActiveWrite(markerKey, 1L, 1_000, 2_000));
+        expireOwner(markerKey, "dead-owner");
+        assertTrue(executor.hasActiveWrite(markerKey, 1L, 60_000, 90_000));
         assertEquals(1L, commands.zcard(markerKey));
         assertTrue(commands.pttl(markerKey) > 0L);
 
-        Thread.sleep(400);
-        assertFalse(executor.hasActiveWrite(markerKey, 1L, 1_000, 2_000));
+        expireOwner(markerKey, "active-owner");
+        assertFalse(executor.hasActiveWrite(markerKey, 1L, 60_000, 90_000));
         assertEquals(0L, commands.zcard(markerKey));
 
-        CasPutOutcome outcome = executor.casPut(cacheKey, versionKey, markerKey, activeWrite.getVersion(), null,
-                bytes("recovered"), 60_000, 90_000, 1L, 1_000, 2_000, CasPutMode.READ_LOAD);
+        ReadSnapshot reader = executor.readSnapshot(versionKey, markerKey, 90_000, 1L, 60_000, 90_000);
+        assertFalse(reader.isReadDuringWrite());
+        CasPutOutcome outcome = executor.casPut(cacheKey, versionKey, markerKey, reader.getVersion(), null,
+                bytes("recovered"), 60_000, 90_000, 1L, 60_000, 90_000, CasPutMode.READ_LOAD);
 
         assertEquals(CasPutOutcome.SUCCESS, outcome);
         assertArrayEquals(bytes("recovered"), commands.get(cacheKey));
+    }
+
+    @Test
+    @DisplayName("直接写超时后拒绝发布，即使版本匹配也保留已有值")
+    void expiredDirectPutDoesNotReplaceOrDeleteExistingValue() {
+        byte[] cacheKey = key("direct-timeout:value");
+        byte[] versionKey = key("direct-timeout:version");
+        byte[] markerKey = key("direct-timeout:marker");
+        String owner = "slow-direct";
+        WriteSnapshot writer = executor.beginWrite(versionKey, markerKey, owner, now(), 60_000, 90_000, 90_000);
+        commands.psetex(cacheKey, 60_000, bytes("current"));
+        expireOwner(markerKey, owner);
+
+        assertEquals(CasPutOutcome.VERSION_CONFLICT,
+                executor.casPut(cacheKey, versionKey, markerKey, writer.getVersion(), owner, bytes("late"),
+                        60_000, 90_000, now(), 60_000, 90_000, CasPutMode.DIRECT_PUT));
+        assertArrayEquals(bytes("current"), commands.get(cacheKey));
+        assertEquals(0L, commands.zcard(markerKey));
+    }
+
+    @Test
+    @DisplayName("慢更新的写标记超时后，新写先提交，两个更新均不得发布未经确认的结果")
+    void expiredUpdateFencesASecondWriterThatAlreadyCommitted() {
+        byte[] cacheKey = key("overlap:value");
+        byte[] versionKey = key("overlap:version");
+        byte[] markerKey = key("overlap:marker");
+        WriteSnapshot slow = executor.beginWrite(versionKey, markerKey, "slow", now(), 60_000, 90_000, 90_000);
+        expireOwner(markerKey, "slow");
+        WriteSnapshot fast = executor.beginWrite(versionKey, markerKey, "fast", now(), 60_000, 90_000, 90_000);
+        assertFalse(fast.isHadActiveWrite());
+
+        // Fast commits first but pauses before CAS. Slow then commits and finishes first.
+        assertEquals(CasPutOutcome.VERSION_CONFLICT,
+                executor.casPut(cacheKey, versionKey, markerKey, slow.getVersion(), "slow", bytes("final"),
+                        60_000, 90_000, now(), 60_000, 90_000, CasPutMode.WRITE_UPDATE));
+        assertNotNull(commands.zscore(markerKey, bytes("fast")));
+        assertEquals(CasPutOutcome.VERSION_CONFLICT,
+                executor.casPut(cacheKey, versionKey, markerKey, fast.getVersion(), "fast", bytes("stale"),
+                        60_000, 90_000, now(), 60_000, 90_000, CasPutMode.WRITE_UPDATE));
+        assertNull(commands.get(cacheKey));
+        assertEquals(0L, commands.zcard(markerKey));
+    }
+
+    @Test
+    @DisplayName("并发更新保守失效时，推进版本并且只移除自己的写标记")
+    void invalidateAndEndWritePreservesOtherOwners() {
+        byte[] cacheKey = key("concurrent:value");
+        byte[] versionKey = key("concurrent:version");
+        byte[] markerKey = key("concurrent:marker");
+        executor.beginWrite(versionKey, markerKey, "first", now(), 60_000, 90_000, 90_000);
+        WriteSnapshot second = executor.beginWrite(versionKey, markerKey, "second", now(), 60_000, 90_000, 90_000);
+        assertTrue(second.isHadActiveWrite());
+        commands.psetex(cacheKey, 60_000, bytes("old"));
+        assertTrue(executor.invalidateAndEndWrite(cacheKey, versionKey, markerKey, "second",
+                90_000, now(), 60_000, 90_000));
+        assertNull(commands.get(cacheKey));
+        assertArrayEquals(bytes(Long.toString(second.getVersion() + 1)), commands.get(versionKey));
+        assertNotNull(commands.zscore(markerKey, bytes("first")));
+        assertNull(commands.zscore(markerKey, bytes("second")));
+        assertTrue(commands.pttl(versionKey) > 0);
+    }
+
+    @Test
+    @DisplayName("版本计数器异常时，开始写失败不能遗留写标记")
+    void failedBeginWriteDoesNotLeaveOwner() {
+        byte[] versionKey = key("invalid-counter:version");
+        byte[] markerKey = key("invalid-counter:marker");
+        commands.psetex(versionKey, 60_000, bytes("malformed"));
+        assertThrows(RuntimeException.class, () ->
+                executor.beginWrite(versionKey, markerKey, "failed-writer", now(), 60_000, 90_000, 90_000));
+        assertEquals(0L, commands.zcard(markerKey));
     }
 
     @Test
@@ -203,6 +315,7 @@ class RedisLuaIntegrationTest {
         assertEquals(CasPutOutcome.VERSION_CONFLICT, outcome);
         assertNull(commands.get(cacheKey));
         assertEquals(0L, commands.zcard(markerKey));
+        assertArrayEquals(bytes("2"), commands.get(versionKey));
     }
 
     @Test
@@ -229,6 +342,12 @@ class RedisLuaIntegrationTest {
         assertTrue(executor.putIfAbsent(cacheKey, bytes("first"), 60_000));
         assertFalse(executor.putIfAbsent(cacheKey, bytes("second"), 60_000));
         assertArrayEquals(bytes("first"), commands.get(cacheKey));
+    }
+
+    private static void expireOwner(byte[] markerKey, String owner) {
+        Double started = commands.zscore(markerKey, bytes(owner));
+        assertNotNull(started);
+        commands.zadd(markerKey, started - 61_000L, bytes(owner));
     }
 
     private static byte[] key(String suffix) {

@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.autoconfigure;
 
 import com.alicp.jetcache.CacheConfigException;
@@ -10,9 +11,10 @@ import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.util.ClassUtils;
 import org.springframework.util.ReflectionUtils;
 
-import java.lang.reflect.Method;
 import java.util.HashSet;
 import java.util.Set;
+
+import static com.qingteng.cacheenhance.jetcache.consistency.core.ConsistencyCacheOperationService.containsResultReference;
 
 public class ConsistencyCacheUpdateAnnotationValidator implements SmartInitializingSingleton, ApplicationContextAware {
 
@@ -52,14 +54,15 @@ public class ConsistencyCacheUpdateAnnotationValidator implements SmartInitializ
             if (cacheUpdate == null) {
                 return;
             }
+            String type = applicationContext.getEnvironment()
+                    .getProperty("jetcache.remote." + cacheUpdate.area() + ".type");
+            if (type != null && !"redis.consistency".equals(type)) {
+                return;
+            }
             if (containsResultReference(cacheUpdate.key()) || containsResultReference(cacheUpdate.condition())) {
                 throw new CacheConfigException("@CacheUpdate key/condition must not reference #result because redis.consistency needs to mark the write key before invoking method: "
                         + method);
             }
         }, ReflectionUtils.USER_DECLARED_METHODS);
-    }
-
-    private static boolean containsResultReference(String expression) {
-        return expression != null && expression.contains("#result");
     }
 }

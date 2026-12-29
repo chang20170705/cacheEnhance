@@ -1,4 +1,5 @@
 # jetcache-cached-auto-refresh
+<!-- Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE. -->
 
 本模块提供 `@CachedAutoRefresh` 注解，用于给已标注 `@Cached` 的方法配置固定入参列表，并在后台周期性删除缓存后调用 Spring 代理方法触发重新加载。
 
@@ -6,9 +7,10 @@
 
 - 通过 Spring SpEL 解析固定入参列表，返回值类型为 `List<List<Object>>`。
 - 每套入参会生成一个刷新 entry，可按周期、随机延迟或均匀分散策略调度。
-- 刷新流程由 `PreAutoRefreshCache` 执行：`cache.REMOVE(key)` 成功后调用原 `@Cached` 代理方法。
+- `PreAutoRefreshCache` 在 `cache.REMOVE(key)` 成功或确认键已不存在后，调用原 `@Cached` 代理方法。
 - 多实例部署时通过 Spring Data Redis 的 `RedisConnectionFactory` 创建内部租约锁，选举单 leader，只有 leader 调度刷新。
-- 全局开关可控制自动刷新是否启用。
+- 关闭自动刷新时不申请租约，也不执行参数表达式。重新启用后，取得租约的实例重新扫描并解析入参。
+- 首次申请租约时 Redis 暂不可用，管理器记录异常并在后台继续重试。
 - 如果没有 Spring Data Redis 的 `RedisConnectionFactory`，模块会记录 error 日志，自动刷新管理器不会创建，刷新功能不生效。
 
 ## 配置示例
@@ -83,7 +85,9 @@ public class UserRefreshArgs {
 
 - `@CachedAutoRefresh` 只能标注在同时标注了 `@Cached` 的方法上。
 - 入参不满足 `@Cached condition` 时，只剔除该套入参并记录日志，不影响其他入参创建任务。
-- `remove` 失败时本轮跳过，不调用业务方法。
+- 显式设置的 `interval`、`minInterval`、`initialDelay` 和 `randomDelay` 都使用注解中的 `timeUnit`。全局 `min-interval-in-millis` 始终以毫秒为单位，默认 30000。设置单个任务的最小间隔时，两者取较大值。
+- 未指定 `interval` 时，使用 `@Cached` 的过期时间乘以 `intervalRatio`。省略比率时采用全局 `default-interval-ratio`，默认 0.8。示例中的刷新周期为 240 秒。
+- Redis 返回 `NOT_EXISTS` 表示键已经不存在，仍会执行回源。删除异常或返回失败时跳过本轮。
 - 业务方法调用失败时本轮跳过。
 - `randomDelay` 和 `spread` 互斥；`randomDelay` 最大不超过刷新周期。
 - 如果目标 cache 使用 `redis.consistency`，刷新时会自然复用一致性缓存的 remove 和 miss load 流程。

@@ -1,3 +1,4 @@
+// Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.autorefresh;
 
 import com.alicp.jetcache.Cache;
@@ -74,6 +75,10 @@ public class CachedAutoRefreshScanner implements SmartInitializingSingleton, App
     }
 
     public void reload() {
+        manager.registerTaskSource(this::scan);
+    }
+
+    private List<AutoRefreshTaskDefinition> scan() {
         List<AutoRefreshTaskDefinition> definitions = new ArrayList<>();
         for (String beanName : applicationContext.getBeanDefinitionNames()) {
             Class<?> beanType = applicationContext.getType(beanName);
@@ -97,14 +102,11 @@ public class CachedAutoRefreshScanner implements SmartInitializingSingleton, App
                 addDefinitionIfNecessary(definitions, beanName, bean, targetClass, method);
             }
         }
-        manager.registerTasks(definitions);
+        return definitions;
     }
 
     public void setEnabled(boolean enabled) {
         manager.setEnabled(enabled);
-        if (enabled) {
-            reload();
-        }
     }
 
     private void addDefinitionIfNecessary(List<AutoRefreshTaskDefinition> definitions,
@@ -140,8 +142,10 @@ public class CachedAutoRefreshScanner implements SmartInitializingSingleton, App
                     beanName, targetMethod);
             return;
         }
-        long minIntervalMillis = Math.max(properties.getMinIntervalInMillis(),
-                autoRefresh.timeUnit().toMillis(autoRefresh.minInterval()));
+        long minIntervalMillis = properties.getMinIntervalInMillis();
+        if (autoRefresh.minInterval() > 0) {
+            minIntervalMillis = Math.max(minIntervalMillis, autoRefresh.timeUnit().toMillis(autoRefresh.minInterval()));
+        }
         if (intervalMillis < minIntervalMillis) {
             logger.warn("cached auto refresh task create failed, bean={}, method={}, reason=interval {}ms less than minInterval {}ms",
                     beanName, targetMethod, intervalMillis, minIntervalMillis);
