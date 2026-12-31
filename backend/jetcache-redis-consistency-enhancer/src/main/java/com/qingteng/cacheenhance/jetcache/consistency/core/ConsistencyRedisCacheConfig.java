@@ -4,6 +4,7 @@ import com.alicp.jetcache.redis.lettuce.RedisLettuceCacheConfig;
 import com.qingteng.cacheenhance.jetcache.consistency.redis.ConsistencyRedisExecutor;
 import com.qingteng.cacheenhance.jetcache.redis.JetCacheEnhancerRedisService;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 public class ConsistencyRedisCacheConfig<K, V> extends RedisLettuceCacheConfig<K, V> {
@@ -14,6 +15,7 @@ public class ConsistencyRedisCacheConfig<K, V> extends RedisLettuceCacheConfig<K
     private boolean rejectPermanentCacheTtl;
     private String versionKeyPrefix = "__jc_ver__:";
     private String writeMarkerKeyPrefix = "__jc_writing__:";
+    private volatile byte[][] metadataPrefixes;
     private JetCacheEnhancerRedisService redisService;
     private ConsistencyRedisExecutor redisExecutor;
 
@@ -67,6 +69,7 @@ public class ConsistencyRedisCacheConfig<K, V> extends RedisLettuceCacheConfig<K
             throw new IllegalArgumentException("versionKeyPrefix must not be empty");
         }
         this.versionKeyPrefix = versionKeyPrefix;
+        metadataPrefixes = null;
     }
 
     public String getWriteMarkerKeyPrefix() {
@@ -78,12 +81,41 @@ public class ConsistencyRedisCacheConfig<K, V> extends RedisLettuceCacheConfig<K
             throw new IllegalArgumentException("writeMarkerKeyPrefix must not be empty");
         }
         this.writeMarkerKeyPrefix = writeMarkerKeyPrefix;
+        metadataPrefixes = null;
     }
 
     public void validateConsistencyConfig() {
         if (writeMarkerKeyTtl.compareTo(writeMarkerTimeout) <= 0) {
             throw new IllegalArgumentException("writeMarkerKeyTtl must be greater than writeMarkerTimeout");
         }
+        metadataPrefixes();
+    }
+
+    byte[][] metadataPrefixes() {
+        byte[][] existing = metadataPrefixes;
+        if (existing != null) {
+            return existing;
+        }
+        String[] prefixes = {versionKeyPrefix, writeMarkerKeyPrefix,
+                VersionKeyGenerator.REFRESH_LOCK_PREFIX, VersionKeyGenerator.REFRESH_TIMESTAMP_PREFIX};
+        for (String prefix : prefixes) {
+            if (prefix.indexOf('{') >= 0) {
+                throw new IllegalArgumentException("Redis metadata prefix cannot contain a hash tag opener: " + prefix);
+            }
+        }
+        for (int i = 0; i < prefixes.length; i++) {
+            for (int j = 0; j < i; j++) {
+                if (prefixes[i].startsWith(prefixes[j]) || prefixes[j].startsWith(prefixes[i])) {
+                    throw new IllegalArgumentException("Redis metadata prefixes overlap: " + prefixes[i] + ", " + prefixes[j]);
+                }
+            }
+        }
+        byte[][] encoded = new byte[prefixes.length][];
+        for (int i = 0; i < prefixes.length; i++) {
+            encoded[i] = prefixes[i].getBytes(StandardCharsets.UTF_8);
+        }
+        metadataPrefixes = encoded;
+        return encoded;
     }
 
     public JetCacheEnhancerRedisService getRedisService() {

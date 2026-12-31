@@ -10,21 +10,28 @@ import java.util.List;
 
 public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor {
 
-    // Switching from a finite TTL to permanent must also clear any previous expiry.
-    private static final String REFRESH_VERSION_TTL =
+    // A snapshot or cancelled write can leave a longer-lived value in place.
+    // Read PTTL before SET/INCR to distinguish a missing version (-2) from a permanent one (-1).
+    // Once a CAS replaces the value or invalidation deletes it, its own TTL applies instead.
+    private static final String PREVIOUS_VERSION_TTL = "local ttl = redis.call('pttl', KEYS[1]);";
+    private static final String EXTEND_VERSION_TTL =
             "if ARGV[1] == '-1' then redis.call('persist', KEYS[1]); " +
-            "else redis.call('pexpire', KEYS[1], ARGV[1]); end;";
+            "elseif ttl ~= -1 and ttl < tonumber(ARGV[1]) then redis.call('pexpire', KEYS[1], ARGV[1]); end;";
 
     private static final byte[] READ_VERSION_SCRIPT = (
+            "redis.replicate_commands();" +
+            PREVIOUS_VERSION_TTL +
             "local v = redis.call('get', KEYS[1]);" +
             "if not v then redis.call('set', KEYS[1], '0'); v = '0'; end;" +
-            REFRESH_VERSION_TTL +
+            EXTEND_VERSION_TTL +
             "return v;"
     ).getBytes(StandardCharsets.UTF_8);
 
     private static final byte[] INCR_VERSION_SCRIPT = (
+            "redis.replicate_commands();" +
+            PREVIOUS_VERSION_TTL +
             "local v = redis.call('incr', KEYS[1]);" +
-            REFRESH_VERSION_TTL +
+            EXTEND_VERSION_TTL +
             "return v;"
     ).getBytes(StandardCharsets.UTF_8);
 
@@ -39,24 +46,26 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
 
     private static final byte[] READ_SNAPSHOT_SCRIPT = (
             "redis.replicate_commands();" +
+            PREVIOUS_VERSION_TTL +
             "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
             "redis.call('zremrangebyscore', KEYS[2], 0, '(' .. tostring(now - ARGV[3]));" +
             "local c = redis.call('zcard', KEYS[2]);" +
             "if c == 0 then redis.call('del', KEYS[2]); else redis.call('pexpire', KEYS[2], ARGV[4]); end;" +
             "local v = redis.call('get', KEYS[1]);" +
             "if not v then redis.call('set', KEYS[1], '0'); v = '0'; end;" +
-            REFRESH_VERSION_TTL +
+            EXTEND_VERSION_TTL +
             "return {v, c};"
     ).getBytes(StandardCharsets.UTF_8);
 
     private static final byte[] BEGIN_WRITE_SCRIPT = (
             "redis.replicate_commands();" +
+            PREVIOUS_VERSION_TTL +
             "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
             "redis.call('zremrangebyscore', KEYS[2], 0, '(' .. tostring(now - ARGV[4]));" +
             "local c = redis.call('zcard', KEYS[2]);" +
             // Redis does not roll back a script error. INCR must succeed before we create an owner.
             "redis.call('incr', KEYS[1]);" +
-            REFRESH_VERSION_TTL +
+            EXTEND_VERSION_TTL +
             "redis.call('zadd', KEYS[2], now, ARGV[2]);" +
             "redis.call('pexpire', KEYS[2], ARGV[5]);" +
             "return {redis.call('get', KEYS[1]), c};"

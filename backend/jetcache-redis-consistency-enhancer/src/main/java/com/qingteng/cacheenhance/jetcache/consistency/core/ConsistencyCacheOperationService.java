@@ -6,12 +6,14 @@ import com.alicp.jetcache.CacheResultCode;
 import com.alicp.jetcache.CacheValueHolder;
 import com.alicp.jetcache.Cache;
 import com.alicp.jetcache.CacheConfigException;
-import com.alicp.jetcache.ProxyCache;
 import com.alicp.jetcache.anno.CacheConsts;
 import com.alicp.jetcache.anno.method.CacheInvokeContext;
 import com.alicp.jetcache.anno.method.ExpressionEvaluator;
+import com.alicp.jetcache.anno.support.CacheAnnoConfig;
+import com.alicp.jetcache.anno.support.CacheInvalidateAnnoConfig;
 import com.alicp.jetcache.anno.support.CacheUpdateAnnoConfig;
 import com.qingteng.cacheenhance.jetcache.consistency.context.CacheWriteTransaction;
+import com.qingteng.cacheenhance.jetcache.consistency.context.CommittedEventScope;
 import com.qingteng.cacheenhance.jetcache.consistency.context.ConsistencyCacheContext;
 import com.qingteng.cacheenhance.jetcache.consistency.context.ConsistencyOperationType;
 import com.qingteng.cacheenhance.jetcache.consistency.context.VersionContext;
@@ -30,9 +32,11 @@ import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 /**
  * Coordinates the redis.consistency protocol for one {@link ConsistentRedisCache}.
@@ -60,7 +64,7 @@ public class ConsistencyCacheOperationService<K, V> {
             return UpdateInvocation.empty();
         }
         Cache<?, ?> cache = context.getCacheFunction().apply(context, update);
-        ConsistentRedisCache<Object, Object> consistentCache = unwrapConsistentRedisCache(cache);
+        ConsistentRedisCache<Object, Object> consistentCache = ConsistencyCacheUtils.unwrapConsistentRedisCache(cache);
         if (consistentCache == null) {
             return UpdateInvocation.empty();
         }
@@ -68,7 +72,7 @@ public class ConsistencyCacheOperationService<K, V> {
         List<UpdateScope> contexts = new ArrayList<>();
         List<ConsistencyCacheContext.ExpectedUpdate> expectedUpdates = new ArrayList<>();
         try {
-            for (Object key : conditionMatches(context, update) ? keys(context, update) : Collections.emptyList()) {
+            for (Object key : matchingKeys(context, update, update.isMulti())) {
                 contexts.add(new UpdateScope(consistentCache, consistentCache.beginWriteUpdate(key, 0, null)));
                 expectedUpdates.add(ConsistencyCacheContext.expectedUpdate(consistentCache, key));
             }
@@ -79,7 +83,32 @@ public class ConsistencyCacheOperationService<K, V> {
         // Guard even an empty key set. A mutable argument may evaluate differently after the call.
         ConsistencyCacheContext.CacheUpdateInvocation invocation =
                 ConsistencyCacheContext.pushCacheUpdateInvocation(consistentCache, expectedUpdates);
+        if (update.isMulti()) {
+            invocation.setBatchKeyCheck(keys -> checkBatchKeys(consistentCache, contexts, keys));
+        }
         return new UpdateInvocation(contexts, invocation);
+    }
+
+    // JetCache zips the second key evaluation with the result by position, then
+    // converts the pairs to a HashMap. At PUT_ALL the original order is gone.
+    private static Object checkBatchKeys(ConsistentRedisCache<Object, Object> cache,
+                                         List<UpdateScope> scopes, Object keys) {
+        Iterable<?> sequence = toIterable(keys);
+        if (sequence == null) {
+            return null;
+        }
+        List<Object> checked = new ArrayList<>(scopes.size());
+        for (Object key : sequence) {
+            int index = checked.size();
+            if (key == null || index >= scopes.size()
+                    || !scopes.get(index).context.matchesPhysicalKey(cache.cacheKey(key))) {
+                logger.warn("@CacheUpdate batch keys changed. Refusing the entire batch");
+                return null;
+            }
+            checked.add(key);
+        }
+        // Supply the same sequence we checked, even for a one-shot Iterable.
+        return checked.size() == scopes.size() ? checked : null;
     }
 
     /**
@@ -90,6 +119,10 @@ public class ConsistencyCacheOperationService<K, V> {
      * method exceptions, veto/condition branches, or unexpected framework exits.</p>
      */
     public static void endCacheUpdate(UpdateInvocation invocation) {
+        endCacheUpdate(invocation, false);
+    }
+
+    public static void endCacheUpdate(UpdateInvocation invocation, boolean invalidateUnfinished) {
         if (invocation == null) {
             return;
         }
@@ -97,6 +130,15 @@ public class ConsistencyCacheOperationService<K, V> {
             List<UpdateScope> contexts = invocation.scopes;
             for (int i = contexts.size() - 1; i >= 0; i--) {
                 UpdateScope scope = contexts.get(i);
+                if (invalidateUnfinished && !scope.context.isDeferred() && !scope.context.isWriteMarkerCleared()) {
+                    // JetCache may skip PUT entirely, e.g. on an invalid value expression.
+                    // The arguments can already refer to a different row at this point.
+                    try {
+                        scope.cache.unwrap(ConsistencyCacheOperationService.class).invalidateUnfinished(scope.context);
+                    } catch (RuntimeException e) {
+                        logger.error("Failed to invalidate unfinished @CacheUpdate", e);
+                    }
+                }
                 try {
                     scope.cache.endWriteUpdate(scope.context);
                 } catch (RuntimeException e) {
@@ -108,6 +150,48 @@ public class ConsistencyCacheOperationService<K, V> {
         } finally {
             if (invocation.cacheUpdateInvocation != null) {
                 ConsistencyCacheContext.popCacheUpdateInvocation(invocation.cacheUpdateInvocation);
+            }
+        }
+    }
+
+    /**
+     * An exceptional return has no trustworthy result. Evict only keys identifiable
+     * from the arguments of an eligible @CacheInvalidate on a consistency cache.
+     * Never let a broken expression or Redis failure replace the original exception.
+     */
+    public static void invalidateOnFailure(CacheInvokeContext context) {
+        List<CacheInvalidateAnnoConfig> invalidations = context.getCacheInvokeConfig().getInvalidateAnnoConfigs();
+        if (invalidations == null) {
+            return;
+        }
+        for (CacheInvalidateAnnoConfig annotation : invalidations) {
+            try {
+                if (containsResultReference(annotation.getKey()) || containsResultReference(annotation.getCondition())) {
+                    continue;
+                }
+                Cache<?, ?> target = context.getCacheFunction().apply(context, annotation);
+                ConsistentRedisCache<Object, Object> cache = ConsistencyCacheUtils.unwrapConsistentRedisCache(target);
+                if (cache == null) {
+                    continue;
+                }
+                Iterable<?> keys = matchingKeys(context, annotation, annotation.isMulti());
+                if (annotation.isMulti()) {
+                    LinkedHashSet<Object> distinct = new LinkedHashSet<>();
+                    keys.forEach(distinct::add);
+                    keys = distinct;
+                }
+                for (Object key : keys) {
+                    if (key == null) {
+                        continue;
+                    }
+                    CacheResult result = cache.invalidateOnFailure(key);
+                    if (!result.isSuccess()) {
+                        logger.error("Failed to invalidate cache {} after failure of {}. Redis result {}",
+                                annotation.getName(), context.getMethod(), result.getMessage());
+                    }
+                }
+            } catch (Throwable cleanupFailure) {
+                logger.error("Failed to apply @CacheInvalidate after failure of {}", context.getMethod(), cleanupFailure);
             }
         }
     }
@@ -185,8 +269,11 @@ public class ConsistencyCacheOperationService<K, V> {
             VersionContext context = ConsistencyCacheContext.peek(cache, key);
             boolean nestedWrite = context != null && context.getOperationType() == ConsistencyOperationType.WRITE_UPDATE
                     && context.belongsToCurrentFrame();
-            if (ReadLoadContext.isActive(cache, key) && !nestedWrite) {
-                // A loader must never acquire a new write version or consume an enclosing writer.
+            if (ReadLoadContext.isInvokingLoader() && context != null && !nestedWrite) {
+                return new CacheResult(CacheResultCode.FAIL, "explicit PUT cannot consume an enclosing write");
+            }
+            if (ReadLoadContext.isActive(cache, key) && !ReadLoadContext.isInvokingLoader() && !nestedWrite) {
+                // Only the framework's fill may consume the pinned snapshot.
                 context = (VersionContext) ReadLoadContext.get(cache, key);
                 if (context == null || !context.matchesPhysicalKey(physicalKey)) {
                     return new CacheResult(CacheResultCode.FAIL, "missing or changed read snapshot");
@@ -194,18 +281,32 @@ public class ConsistencyCacheOperationService<K, V> {
             } else {
                 ConsistencyCacheContext.CacheUpdateInvocation invocation =
                         ConsistencyCacheContext.currentCacheUpdateInvocation(cache);
+                if (invocation != null && CacheWriteTransaction.rolledBack()) {
+                    return new CacheResult(CacheResultCode.FAIL, "@CacheUpdate transaction rolled back");
+                }
                 if ((invocation != null && (!nestedWrite || !invocation.contains(cache, key)))
                         || (context != null && !context.matchesPhysicalKey(physicalKey))) {
-                    logger.error("@CacheUpdate lost its write context or changed key. Invalidating the target");
-                    invalidateOrDefer(physicalKey, ttl, null);
+                    logger.error("@CacheUpdate lost its write context or changed key. Refusing final PUT");
+                    // Annotation cleanup holds the original physical keys. A manual
+                    // invocation has no such callback, so invalidate its original keys here.
+                    if (invocation != null) {
+                        for (Object original : invocation.unmanagedKeys(cache)) {
+                            @SuppressWarnings("unchecked")
+                            K originalKey = (K) original;
+                            invalidateOrDefer(cache.cacheKey(originalKey), ttl, null, false);
+                        }
+                    } else if (nestedWrite) {
+                        invalidateOrDefer(context.getPhysicalKey(), ttl, context, false);
+                    }
                     return new CacheResult(CacheResultCode.FAIL, "@CacheUpdate final PUT lost WRITE_UPDATE context");
                 }
             }
-            if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            if (TransactionSynchronizationManager.isActualTransactionActive()
+                    || (nestedWrite && CacheWriteTransaction.outcomeUnknown())) {
                 if (context != null && context.getOperationType() == ConsistencyOperationType.READ_LOAD) {
                     return new CacheResult(CacheResultCode.FAIL, "transactional load is private");
                 }
-                return invalidateOrDefer(physicalKey, ttl, context);
+                return invalidateOrDefer(physicalKey, ttl, context, false);
             }
             return putWithCurrentContext(physicalKey, context, value, cacheTtlMillis(expireAfterWrite, timeUnit), ttl);
         } catch (Exception e) {
@@ -214,11 +315,23 @@ public class ConsistencyCacheOperationService<K, V> {
     }
 
     public CacheResult remove(K key) {
+        return remove(key, false);
+    }
+
+    CacheResult remove(K key, boolean invalidateOnRollback) {
         try {
-            return invalidateOrDefer(cache.cacheKey(key), defaultVersionTtlMillis(), null);
+            if (!invalidateOnRollback && CacheWriteTransaction.rolledBack()) {
+                return CacheResult.SUCCESS_WITHOUT_MSG;
+            }
+            return invalidateOrDefer(cache.cacheKey(key), defaultVersionTtlMillis(), null, invalidateOnRollback);
         } catch (Exception e) {
             return new CacheResult(e);
         }
+    }
+
+    private void invalidateUnfinished(VersionContext context) {
+        logger.warn("@CacheUpdate did not complete a PUT. Invalidating the original cache key");
+        invalidateOrDefer(context.getPhysicalKey(), defaultVersionTtlMillis(), context, false);
     }
 
     /**
@@ -226,7 +339,7 @@ public class ConsistencyCacheOperationService<K, V> {
      * Capture physical keys now, as arguments and thread-local scopes may be gone at completion.
      * Never replay a saved value after commit, as a later writer may already have committed.
      */
-    private CacheResult invalidateOrDefer(byte[] key, long ttl, VersionContext context) {
+    private CacheResult invalidateOrDefer(byte[] key, long ttl, VersionContext context, boolean invalidateOnRollback) {
         byte[] cacheKey = key.clone();
         byte[] versionKey = VersionKeyGenerator.versionKey(cacheKey, config.getVersionKeyPrefix());
         byte[] markerKey = VersionKeyGenerator.markerKey(cacheKey, config.getWriteMarkerKeyPrefix());
@@ -235,6 +348,10 @@ public class ConsistencyCacheOperationService<K, V> {
                     ? CacheResult.SUCCESS_WITHOUT_MSG : CacheResult.FAIL_WITHOUT_MSG;
         }
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            if (context == null && CommittedEventScope.isActive()) {
+                return invalidate(cacheKey, versionKey, markerKey, ttl, null)
+                        ? CacheResult.SUCCESS_WITHOUT_MSG : CacheResult.FAIL_WITHOUT_MSG;
+            }
             logger.error("Cannot schedule Redis invalidation. Spring transaction synchronization is disabled");
             return CacheResult.FAIL_WITHOUT_MSG;
         }
@@ -243,7 +360,9 @@ public class ConsistencyCacheOperationService<K, V> {
             @Override
             public void afterCompletion(int status) {
                 try {
-                    if (status != STATUS_ROLLED_BACK) {
+                    // Exceptional @CacheInvalidate requests eviction for every outcome.
+                    // Evicting only before commit would let a reader refill the old value.
+                    if (invalidateOnRollback || status != STATUS_ROLLED_BACK) {
                         // On an unknown outcome, drop the cached value rather than trusting it.
                         invalidate(cacheKey, versionKey, markerKey, ttl, context);
                     }
@@ -434,35 +553,23 @@ public class ConsistencyCacheOperationService<K, V> {
         return PutPlan.context(context.getVersion(), context.getOwnerId(), mode);
     }
 
-    private static boolean conditionMatches(CacheInvokeContext context, CacheUpdateAnnoConfig update) {
-        String condition = update.getCondition();
+    private static boolean conditionMatches(CacheInvokeContext context, CacheAnnoConfig annotation) {
+        String condition = annotation.getCondition();
         try {
-            if (update.getConditionEvaluator() == null) {
+            if (annotation.getConditionEvaluator() == null) {
                 if (CacheConsts.isUndefined(condition)) {
-                    update.setConditionEvaluator(ignored -> true);
+                    annotation.setConditionEvaluator(ignored -> true);
                 } else {
-                    ExpressionEvaluator evaluator = new ExpressionEvaluator(condition, update.getDefineMethod());
-                    update.setConditionEvaluator(o -> (Boolean) evaluator.apply(o));
+                    ExpressionEvaluator evaluator = new ExpressionEvaluator(condition, annotation.getDefineMethod());
+                    annotation.setConditionEvaluator(o -> (Boolean) evaluator.apply(o));
                 }
             }
-            return Boolean.TRUE.equals(update.getConditionEvaluator().apply(context));
+            return Boolean.TRUE.equals(annotation.getConditionEvaluator().apply(context));
         } catch (Exception e) {
             logger.error("error occurs when eval condition \"{}\" in {}:{}", condition, context.getMethod(),
                     e.getMessage(), e);
             return false;
         }
-    }
-
-    @SuppressWarnings("unchecked")
-    private static ConsistentRedisCache<Object, Object> unwrapConsistentRedisCache(Cache<?, ?> cache) {
-        Cache<?, ?> current = cache;
-        while (current instanceof ProxyCache) {
-            current = ((ProxyCache<?, ?>) current).getTargetCache();
-        }
-        if (current instanceof ConsistentRedisCache) {
-            return (ConsistentRedisCache<Object, Object>) current;
-        }
-        return null;
     }
 
     private static void validatePreMethodExpressions(CacheUpdateAnnoConfig update) {
@@ -499,41 +606,80 @@ public class ConsistencyCacheOperationService<K, V> {
         return false;
     }
 
-    private static Iterable<?> keys(CacheInvokeContext context, CacheUpdateAnnoConfig update) {
-        Object key = evalKey(context, update);
+    private static Iterable<?> matchingKeys(CacheInvokeContext context, CacheAnnoConfig annotation, boolean multi) {
+        if (!conditionMatches(context, annotation)) {
+            return Collections.emptyList();
+        }
+        Object key = evalKey(context, annotation);
         if (key == null) {
             return Collections.emptyList();
         }
-        if (!update.isMulti()) {
+        if (!multi) {
             return Collections.singletonList(key);
         }
         Iterable<?> iterable = toIterable(key);
         if (iterable == null) {
-            logger.error("jetcache @CacheUpdate key is not instance of Iterable or array: {}",
-                    update.getDefineMethod());
+            logger.error("JetCache multi key must be an Iterable or array: {}",
+                    annotation.getDefineMethod());
             return Collections.emptyList();
         }
         return iterable;
     }
 
-    private static Object evalKey(CacheInvokeContext context, CacheUpdateAnnoConfig update) {
-        String key = update.getKey();
+    private static Object evalKey(CacheInvokeContext context, CacheAnnoConfig annotation) {
+        String key = annotation.getKey();
         try {
-            if (update.getKeyEvaluator() == null) {
-                if (CacheConsts.isUndefined(key)) {
-                    update.setKeyEvaluator(o -> {
-                        CacheInvokeContext c = (CacheInvokeContext) o;
-                        return c.getArgs() == null || c.getArgs().length == 0 ? NULL_KEY : c.getArgs();
-                    });
-                } else {
-                    ExpressionEvaluator evaluator = new ExpressionEvaluator(key, update.getDefineMethod());
-                    update.setKeyEvaluator(evaluator::apply);
+            if (annotation instanceof CacheUpdateAnnoConfig && ((CacheUpdateAnnoConfig) annotation).isMulti()) {
+                // JetCache shares the evaluator across calls. Only install the decorator
+                // once. The pre-call evaluation must not consume an outer batch's guard.
+                Function<Object, Object> evaluator;
+                synchronized (annotation) {
+                    evaluator = annotation.getKeyEvaluator();
+                    if (!(evaluator instanceof BatchKeyEvaluator)) {
+                        evaluator = new BatchKeyEvaluator(annotation,
+                                evaluator != null ? evaluator : keyEvaluator(annotation));
+                        annotation.setKeyEvaluator(evaluator);
+                    }
                 }
+                return ((BatchKeyEvaluator) evaluator).delegate.apply(context);
             }
-            return update.getKeyEvaluator().apply(context);
+            if (annotation.getKeyEvaluator() == null) {
+                annotation.setKeyEvaluator(keyEvaluator(annotation));
+            }
+            return annotation.getKeyEvaluator().apply(context);
         } catch (Exception e) {
             logger.error("error occurs when eval key \"{}\" in {}:{}", key, context.getMethod(), e.getMessage(), e);
             return null;
+        }
+    }
+
+    private static Function<Object, Object> keyEvaluator(CacheAnnoConfig annotation) {
+        if (CacheConsts.isUndefined(annotation.getKey())) {
+            return o -> {
+                CacheInvokeContext c = (CacheInvokeContext) o;
+                return c.getArgs() == null || c.getArgs().length == 0 ? NULL_KEY : c.getArgs();
+            };
+        }
+        ExpressionEvaluator evaluator = new ExpressionEvaluator(annotation.getKey(), annotation.getDefineMethod());
+        return evaluator::apply;
+    }
+
+    private static final class BatchKeyEvaluator implements Function<Object, Object> {
+        private final CacheAnnoConfig annotation;
+        private final Function<Object, Object> delegate;
+
+        BatchKeyEvaluator(CacheAnnoConfig annotation, Function<Object, Object> delegate) {
+            this.annotation = annotation;
+            this.delegate = delegate;
+        }
+
+        @Override
+        public Object apply(Object input) {
+            Object keys = delegate.apply(input);
+            ConsistentRedisCache<?, ?> target = ConsistencyCacheUtils.unwrapConsistentRedisCache(annotation.getCache());
+            ConsistencyCacheContext.CacheUpdateInvocation invocation =
+                    ConsistencyCacheContext.currentCacheUpdateInvocation(target);
+            return invocation == null ? keys : invocation.checkBatchKeys(keys);
         }
     }
 

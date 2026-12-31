@@ -44,13 +44,22 @@ public class ConsistencyJetCacheMethodInterceptor implements MethodInterceptor {
         if (context == null) {
             return delegate.invoke(invocation);
         }
-        try (CacheWriteTransaction ignored = CacheWriteTransaction.observe()) {
+        try (CacheWriteTransaction transaction = CacheWriteTransaction.observe(invocation)) {
             ConsistencyCacheOperationService.UpdateInvocation updateInvocation =
                     ConsistencyCacheOperationService.beginCacheUpdate(context);
+            boolean returned = false;
             try {
-                return delegate.invoke(invocation);
+                Object result = delegate.invoke(invocation);
+                returned = true;
+                return result;
+            } catch (Throwable failure) {
+                // JetCache only runs @CacheInvalidate on a normal return. The database
+                // can already be committed even though the transaction advice threw.
+                ConsistencyCacheOperationService.invalidateOnFailure(context);
+                throw failure;
             } finally {
-                ConsistencyCacheOperationService.endCacheUpdate(updateInvocation);
+                ConsistencyCacheOperationService.endCacheUpdate(updateInvocation,
+                        transaction.needsInvalidation(returned));
             }
         }
     }

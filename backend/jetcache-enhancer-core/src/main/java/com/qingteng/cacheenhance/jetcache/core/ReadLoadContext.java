@@ -23,6 +23,7 @@ public final class ReadLoadContext {
     private final Object key;
     private final Set<?> keys;
     private Object token;
+    private boolean invokingLoader;
     private Object snapshot = UNSET;
     private Map<Object, Map<Object, Object>> snapshots;
 
@@ -58,6 +59,16 @@ public final class ReadLoadContext {
 
     public static boolean isActive() {
         return CURRENT.get() != null;
+    }
+
+    /** A PUT explicitly issued by loader code is a write, not its eventual read fill. */
+    public static void setInvokingLoader(boolean invoking) {
+        CURRENT.get().invokingLoader = invoking;
+    }
+
+    public static boolean isInvokingLoader() {
+        ReadLoadContext frame = CURRENT.get();
+        return frame != null && frame.invokingLoader;
     }
 
     /** Identity for comparing invocation nesting without retaining the frame or its snapshots. */

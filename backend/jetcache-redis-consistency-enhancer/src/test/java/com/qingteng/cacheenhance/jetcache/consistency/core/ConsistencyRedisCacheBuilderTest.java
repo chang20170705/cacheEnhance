@@ -1,6 +1,10 @@
 package com.qingteng.cacheenhance.jetcache.consistency.core;
 
+import com.alicp.jetcache.Cache;
 import com.alicp.jetcache.CacheBuilder;
+import com.alicp.jetcache.CacheLoader;
+import com.qingteng.cacheenhance.jetcache.consistency.support.InMemoryConsistencyRedisExecutor;
+import com.qingteng.cacheenhance.jetcache.consistency.support.JavaSerialization;
 import com.alicp.jetcache.autoconfigure.AutoConfigureBeans;
 import com.alicp.jetcache.autoconfigure.RedisLettuceAutoConfiguration;
 import com.qingteng.cacheenhance.jetcache.consistency.autoconfigure.ConsistencyRedisAutoConfiguration;
@@ -11,6 +15,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -48,5 +53,34 @@ class ConsistencyRedisCacheBuilderTest {
         builder.setWriteMarkerKeyTtl(Duration.ofSeconds(60));
 
         assertThrows(IllegalArgumentException.class, builder::buildCache);
+    }
+
+    @Test
+    void publicBuilderProtectsAllLoadingEntrypointsAndRemainsReusable() {
+        InMemoryConsistencyRedisExecutor redis = new InMemoryConsistencyRedisExecutor();
+        ConsistencyRedisCacheBuilder<?> builder = ConsistencyRedisCacheBuilder.createConsistencyRedisCacheBuilder();
+        builder.setKeyPrefix("builder:");
+        builder.setExpireAfterWriteInMillis(60000);
+        builder.setValueEncoder(JavaSerialization::serialize);
+        builder.setValueDecoder(JavaSerialization::deserialize);
+        builder.getConfig().setRedisExecutor(redis);
+        Cache<String, String> writer = builder.buildCache();
+        Cache<String, String> reader = builder.buildCache();
+        CacheLoader<String, String> slow = key -> {
+            assertTrue(writer.PUT(key, "B").isSuccess());
+            return "A";
+        };
+        assertEquals("A", reader.computeIfAbsent("manual", slow));
+        assertEquals("B", writer.get("manual"));
+        builder.getConfig().setLoader(slow);
+        Cache<String, String> single = builder.buildCache();
+        Cache<String, String> batch = builder.buildCache();
+        assertEquals("A", single.get("one"));
+        assertEquals("B", writer.get("one"));
+        assertEquals("A", batch.getAll(java.util.Collections.singleton("many")).get("many"));
+        assertEquals("B", writer.get("many"));
+        assertSame(slow, builder.getConfig().getLoader());
+        assertEquals(3, redis.count("casPut:DIRECT_PUT"));
+        assertEquals(3, redis.count("casPut:READ_LOAD"));
     }
 }

@@ -15,13 +15,16 @@ import com.alicp.jetcache.external.AbstractExternalCache;
 import com.alicp.jetcache.support.JetCacheExecutor;
 import com.qingteng.cacheenhance.jetcache.consistency.context.ConsistencyCacheContext;
 import com.qingteng.cacheenhance.jetcache.consistency.context.VersionContext;
+import com.qingteng.cacheenhance.jetcache.consistency.redis.ConsistencyRedisExecutor;
+import com.qingteng.cacheenhance.jetcache.consistency.redis.WriteSnapshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -199,43 +202,50 @@ public class ConsistencyRefreshCache<K, V> extends RefreshCache<K, V> {
             }
         }
 
-        private void externalLoad(final Cache concreteCache, final long currentTime) throws Throwable {
-            byte[] newKey = ((AbstractExternalCache) concreteCache).buildKey(key);
-            byte[] lockKey = combine(newKey, LOCK_KEY_SUFFIX);
-            long loadTimeout = config.getRefreshPolicy().getRefreshLockTimeoutMillis();
-            long refreshMillis = config.getRefreshPolicy().getRefreshMillis();
-            byte[] timestampKey = combine(newKey, TIMESTAMP_KEY_SUFFIX);
-
-            CacheGetResult refreshTimeResult = concreteCache.GET(timestampKey);
-            boolean shouldLoad = false;
-            if (refreshTimeResult.isSuccess()) {
-                shouldLoad = currentTime >= Long.parseLong(refreshTimeResult.getValue().toString()) + refreshMillis;
-            } else if (refreshTimeResult.getResultCode() == com.alicp.jetcache.CacheResultCode.NOT_EXISTS) {
-                shouldLoad = true;
-            }
-
-            if (!shouldLoad) {
+        private void externalLoad() throws Throwable {
+            ConsistentRedisCache<K, V> target = consistentRedisCache();
+            ConsistencyRedisExecutor executor = target.unwrap(ConsistencyRedisExecutor.class);
+            // These are already physical keys. JetCache's public GET/PUT would add
+            // the business prefix a second time and make metadata visible as data.
+            byte[] physical = target.cacheKey(key);
+            byte[] timestampKey = VersionKeyGenerator.refreshTimestampKey(physical);
+            if (executor.get(timestampKey) != null) {
                 if (multiLevelCache) {
                     refreshUpperCaches(key);
                 }
                 return;
             }
 
-            Runnable refreshAction = () -> {
-                try {
-                    if (load()) {
-                        concreteCache.put(timestampKey, String.valueOf(System.currentTimeMillis()));
+            RefreshPolicy policy = config.getRefreshPolicy();
+            if (policy == null || policy.getRefreshMillis() <= 0) {
+                return;
+            }
+            long interval = policy.getRefreshMillis();
+            // A zero-millisecond Redis lease would disappear inside the acquisition script.
+            long timeout = policy.getRefreshLockTimeoutMillis() > 0 ? policy.getRefreshLockTimeoutMillis() : interval;
+            byte[] lockKey = VersionKeyGenerator.refreshLockKey(physical);
+            byte[] lockVersionKey = VersionKeyGenerator.refreshLockVersionKey(physical);
+            String owner = UUID.randomUUID().toString();
+            // Use the executor's existing atomic lease primitives on a separate owner set.
+            // Even after a timeout, finally can release only this contender's own token.
+            WriteSnapshot lease = executor.beginWrite(lockVersionKey, lockKey, owner,
+                    System.currentTimeMillis(), timeout, timeout, timeout);
+            try {
+                if (lease.isHadActiveWrite()) {
+                    if (multiLevelCache) {
+                        JetCacheExecutor.heavyIOExecutor().schedule(
+                                () -> refreshUpperCaches(key), interval / 5, TimeUnit.MILLISECONDS);
                     }
-                } catch (Throwable e) {
-                    throw new CacheException("refresh error", e);
+                    return;
                 }
-            };
-
-            boolean lockSuccess = concreteCache.tryLockAndRun(lockKey, loadTimeout, TimeUnit.MILLISECONDS,
-                    refreshAction);
-            if (!lockSuccess && multiLevelCache) {
-                JetCacheExecutor.heavyIOExecutor().schedule(
-                        () -> refreshUpperCaches(key), (long) (0.2 * refreshMillis), TimeUnit.MILLISECONDS);
+                // Another instance may have finished between our first check and acquisition.
+                // Let Redis expire the timestamp so JVM clock skew cannot suppress refresh.
+                if (executor.get(timestampKey) == null && load()) {
+                    byte[] timestamp = Long.toString(System.currentTimeMillis()).getBytes(StandardCharsets.US_ASCII);
+                    executor.putIfAbsent(timestampKey, timestamp, interval);
+                }
+            } finally {
+                executor.endWrite(lockKey, owner, System.currentTimeMillis(), timeout, timeout);
             }
         }
 
@@ -270,7 +280,7 @@ public class ConsistencyRefreshCache<K, V> extends RefreshCache<K, V> {
                 logger.debug("consistency refresh key: {}", key);
                 Cache concreteCache = concreteCache();
                 if (concreteCache instanceof AbstractExternalCache) {
-                    externalLoad(concreteCache, now);
+                    externalLoad();
                 } else {
                     load();
                 }
@@ -278,11 +288,5 @@ public class ConsistencyRefreshCache<K, V> extends RefreshCache<K, V> {
                 logger.error("consistency refresh error: key=" + key, e);
             }
         }
-    }
-
-    private byte[] combine(byte[] first, byte[] second) {
-        byte[] combined = Arrays.copyOf(first, first.length + second.length);
-        System.arraycopy(second, 0, combined, first.length, second.length);
-        return combined;
     }
 }

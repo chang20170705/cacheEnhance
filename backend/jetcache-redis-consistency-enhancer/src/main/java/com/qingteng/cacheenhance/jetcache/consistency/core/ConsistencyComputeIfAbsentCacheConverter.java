@@ -14,7 +14,7 @@ public class ConsistencyComputeIfAbsentCacheConverter implements JetCacheEnhance
     @Override
     public boolean supports(CacheConvertContext context, Cache<?, ?> cache) {
         return ConsistencyCacheUtils.containsConsistentRedisCache(cache)
-                && !ConsistencyCacheUtils.containsComputeIfAbsentProxy(cache);
+                && !ConsistencyCacheUtils.hasProtectedLoadEntry(cache);
     }
 
     @Override

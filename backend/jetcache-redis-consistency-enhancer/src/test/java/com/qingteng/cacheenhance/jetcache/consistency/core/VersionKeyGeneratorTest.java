@@ -1,12 +1,18 @@
 package com.qingteng.cacheenhance.jetcache.consistency.core;
 
+import io.lettuce.core.cluster.SlotHash;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class VersionKeyGeneratorTest {
 
@@ -29,11 +35,41 @@ class VersionKeyGeneratorTest {
     }
 
     @Test
-    @DisplayName("场景：cacheKey 含空 hash tag；方式：按 Redis Cluster 规则视为无效 tag，校验回退到完整 cacheKey 包 tag")
-    void wrapsWholeCacheKeyWhenHashTagIsEmpty() {
-        byte[] cacheKey = bytes("user:{}");
+    @DisplayName("空标签、孤立右括号和二进制键的全部元数据与业务键同槽且相互独立")
+    void metadataRetainsIdentityAndSlot() {
+        Set<ByteBuffer> seen = new HashSet<>();
+        for (String key : new String[]{"", "x", "{x}", "{x}:tail", "~t{x}", "~s{x}:key", "user:{}",
+                "user:a}b", "a{}{b}", "a}b{c}", "{", "}", "{{", "{{}", "user:{1",
+                "{user:{1}", "user:{1}", "user:{1}:a", "user:{1}:b"}) {
+            checkKeys(bytes(key), seen);
+        }
+        checkKeys(new byte[]{(byte) 0xff, '}', 0}, seen);
+        checkKeys(new byte[]{(byte) 0xfe, '}', 0}, seen);
+    }
 
-        assertEquals("__jc_ver__:{user:{}}", text(VersionKeyGenerator.versionKey(cacheKey, "__jc_ver__:")));
+    private void checkKeys(byte[] key, Set<ByteBuffer> seen) {
+        for (byte[] metadata : new byte[][]{VersionKeyGenerator.versionKey(key, "v:"),
+                VersionKeyGenerator.markerKey(key, "m:"), VersionKeyGenerator.refreshTimestampKey(key),
+                VersionKeyGenerator.refreshLockKey(key), VersionKeyGenerator.refreshLockVersionKey(key)}) {
+            assertEquals(SlotHash.getSlot(key), SlotHash.getSlot(metadata), text(key));
+            assertTrue(seen.add(ByteBuffer.wrap(metadata)), text(metadata));
+        }
+    }
+
+    @Test
+    void rejectsReservedPhysicalNamesAndAmbiguousMetadataPrefixes() {
+        ConsistencyRedisCacheConfig<String, String> config = new ConsistencyRedisCacheConfig<>();
+        for (String name : new String[]{"__jc_ver__:{u}", "__jc_writing__:{u}", "__jc_refresh_ts__:{u}",
+                "__jc_refresh_lock__:owners:{u}"}) {
+            assertThrows(IllegalArgumentException.class, () -> VersionKeyGenerator.validateCacheKey(bytes(name), config));
+        }
+        VersionKeyGenerator.validateCacheKey(bytes("user:__jc_ver__:{u}"), config);
+        config.setVersionKeyPrefix("new:");
+        assertThrows(IllegalArgumentException.class, () -> VersionKeyGenerator.validateCacheKey(bytes("new:{u}"), config));
+        for (String bad : new String[]{"new:", "new:sub:", "__jc_refresh_", "bad:{tag}:"}) {
+            config.setWriteMarkerKeyPrefix(bad);
+            assertThrows(IllegalArgumentException.class, config::validateConsistencyConfig);
+        }
     }
 
     @Test

@@ -8,6 +8,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Function;
 
 public final class ConsistencyCacheContext {
 
@@ -123,6 +124,7 @@ public final class ConsistencyCacheContext {
     public static final class CacheUpdateInvocation {
         private final Object target;
         private final List<ExpectedUpdate> expectedUpdates;
+        private Function<Object, Object> batchKeyCheck;
 
         private CacheUpdateInvocation(Object target, Collection<ExpectedUpdate> expectedUpdates) {
             this.target = target;
@@ -145,6 +147,14 @@ public final class ConsistencyCacheContext {
             return false;
         }
 
+        public void setBatchKeyCheck(Function<Object, Object> batchKeyCheck) {
+            this.batchKeyCheck = batchKeyCheck;
+        }
+
+        public Object checkBatchKeys(Object keys) {
+            return batchKeyCheck == null ? keys : batchKeyCheck.apply(keys);
+        }
+
         public boolean contains(Object cache, Object key) {
             for (ExpectedUpdate expectedUpdate : expectedUpdates) {
                 if (expectedUpdate.cache == cache && Objects.equals(expectedUpdate.key, key)) {
@@ -152,6 +162,20 @@ public final class ConsistencyCacheContext {
                 }
             }
             return false;
+        }
+
+        /** Legacy, manually pushed scopes have no enclosing annotation cleanup. */
+        public List<Object> unmanagedKeys(Object cache) {
+            if (target != null) {
+                return Collections.emptyList();
+            }
+            List<Object> keys = new ArrayList<>();
+            for (ExpectedUpdate expected : expectedUpdates) {
+                if (expected.cache == cache) {
+                    keys.add(expected.key);
+                }
+            }
+            return keys;
         }
     }
 

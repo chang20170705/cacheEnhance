@@ -5,7 +5,7 @@
 
 数据库和 Redis 都已经写入 B，一个先读到 A 的慢请求却把 Redis 改回了 A。这个组件给 JetCache 的回填增加一次版本检查，阻止这个旧值继续影响后来的请求。
 
-[图解与实验](docs/stale-fill-zh.md) · [事务和并发边界](backend/jetcache-redis-consistency-enhancer/README.md)
+[图解与实验](docs/stale-fill-zh.md) · [技术复盘与双 JVM 实验](docs/consistency-postmortem-zh.md) · [事务和并发边界](backend/jetcache-redis-consistency-enhancer/README.md)
 
 在仓库根目录用 JDK 17、Maven 和 Docker 运行对照实验。脚本创建临时 Redis，退出时自动清理。
 
@@ -47,7 +47,7 @@ backend/
 - `@Cached miss` 回源前读取 Redis version/write marker 快照，回源后仅在快照仍安全时写入缓存。
 - `@CacheUpdate` 在业务方法执行前打开写作用域，事务已提交时执行 CAS。仍处于外层事务时，在提交后失效。
 - 检测到并发写时采用保守策略：删除缓存，而不是冒险写入一个无法证明正确的值。
-- `@CacheInvalidate` 在业务方法和事务成功后删除缓存并推进 version。
+- `@CacheInvalidate` 删除缓存并推进版本。方法抛出异常时，`redis.consistency` 也会在事务结束后对符合条件的键执行失效，并保留原异常。请用稳定入参计算 `key` 和 `condition`，详见[写方法的事务约定](backend/jetcache-redis-consistency-enhancer/README.md#写方法的事务约定)。
 - 直接 `put` 也会进入 version/write-marker 协议。
 - `putIfAbsent` 保留 JetCache 语义，不纳入一致性协议，只打印 warning，由调用方保证正确性。
 - JetCache 原生 `RefreshCache` 会被包装，使后台 refresh 写入也走一致性协议。
@@ -251,6 +251,10 @@ env \
 - 固定入参自动刷新的扫描、leader 租约、remove 后加载、condition 过滤。
 
 ## 一致性边界
+
+**同键防击穿。** 启用 `@CachePenetrationProtect` 后，等待线程醒来重读 Redis，不直接使用其他线程的查询结果。该协调只覆盖同一 JVM 的同一缓存实例。超时后仍未命中会抛出 `CacheException`。详见[加载规则](backend/jetcache-redis-consistency-enhancer/README.md#同键防击穿)和[特殊键升级注意事项](backend/jetcache-redis-consistency-enhancer/README.md#升级注意事项)。
+
+**回源成本。** 同一个热点键在回源期间频繁更新或失效，可能导致连续多次回填被拒绝。查询返回 `null` 时是否缓存由业务方决定。两种情况都会影响数据库查询量，详见[空值与同一键的频繁失效](backend/jetcache-redis-consistency-enhancer/README.md#空值与同一键的频繁失效)。
 
 在进入加载代理时已有 Spring 同步事务的情况下，`computeIfAbsent` 及配置了 loader 的 `LoadingCache.get/getAll` 直接回源，跳过缓存和同键共享加载。事务内的写入及删除通常推迟到提交后执行失效。若事务发生挂起与恢复，组件还会立即失效一次，以覆盖独立提交。原始 `GET` 只查询缓存。请评估额外的数据库读取量。
 

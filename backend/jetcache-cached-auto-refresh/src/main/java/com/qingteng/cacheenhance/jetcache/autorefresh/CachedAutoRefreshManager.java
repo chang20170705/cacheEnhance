@@ -44,6 +44,11 @@ public class CachedAutoRefreshManager implements DisposableBean {
     private Supplier<List<AutoRefreshTaskDefinition>> taskSource;
     private volatile ScheduledFuture<?> leadershipFuture;
     private volatile AutoRefreshLeadership leaderLock;
+    // A candidate already owns a lease while the scanner is still resolving business arguments.
+    private AutoRefreshLeadership heldLease;
+    // Incremented under the manager monitor when a schedule is cancelled. A running
+    // round can outlive its cancelled future and must not publish into its successor.
+    private volatile long scheduleGeneration;
 
     public CachedAutoRefreshManager(CachedAutoRefreshProperties properties, RedisLeaseService leaseService) {
         this(properties, leaseService, new PreAutoRefreshCache());
@@ -93,6 +98,9 @@ public class CachedAutoRefreshManager implements DisposableBean {
         }
         // The first attempt can fail while Redis is starting. Always install the retry task.
         electLeaderSafely();
+        if (!enabled.get() || taskSource == null || leadershipFuture != null) {
+            return; // A scan may have disabled or re-registered this manager.
+        }
         long interval = Math.max(1_000L, Math.min(
                 positive(properties.getLeaderRenewIntervalInMillis(), 30_000L),
                 positive(properties.getLeaderAcquireIntervalInMillis(), 10_000L)));
@@ -106,47 +114,42 @@ public class CachedAutoRefreshManager implements DisposableBean {
     }
 
     public void refreshNow() {
-        if (!enabled.get() || !ensureLeader() || !confirmLeader()) {
-            return;
-        }
-        cancelRefreshTasks();
-        if (Boolean.TRUE.equals(refreshThread.get())) {
-            runImmediateRefreshTasksInline();
-            if (enabled.get() && leader.get() && confirmLeader()) {
-                scheduleRefreshTasks(false);
+        final long generation;
+        final List<AutoRefreshTaskDefinition> snapshot;
+        synchronized (this) {
+            if (!enabled.get() || !ensureLeader() || !confirmLeader(scheduleGeneration)) {
+                return;
             }
-            return;
+            cancelRefreshTasks();
+            generation = scheduleGeneration;
+            snapshot = definitions;
         }
-        List<ScheduledFuture<?>> immediateFutures = scheduleImmediateRefreshTasks();
-        waitImmediateRefreshTasks(immediateFutures);
-        if (enabled.get() && leader.get() && confirmLeader()) {
-            scheduleRefreshTasks(false);
-        }
-    }
 
-    private void runImmediateRefreshTasksInline() {
-        for (AutoRefreshTaskDefinition definition : definitions) {
+        // Never wait for workers or call business code while holding the manager monitor.
+        boolean inline = Boolean.TRUE.equals(refreshThread.get());
+        List<ScheduledFuture<?>> immediateFutures = new ArrayList<>();
+        for (AutoRefreshTaskDefinition definition : snapshot) {
             for (AutoRefreshTaskEntry entry : definition.getEntries()) {
-                if (enabled.get() && confirmLeader()) {
+                if (inline) {
+                    if (!confirmLeader(generation)) {
+                        return;
+                    }
                     refreshOne(definition, entry);
+                } else {
+                    ScheduledFuture<?> future = scheduleEntry(generation, definition, entry, 0L);
+                    if (future == null) {
+                        return; // A newer schedule has already cancelled this batch.
+                    }
+                    immediateFutures.add(future);
                 }
             }
         }
-    }
-
-    private List<ScheduledFuture<?>> scheduleImmediateRefreshTasks() {
-        List<ScheduledFuture<?>> immediateFutures = new ArrayList<>();
-        for (AutoRefreshTaskDefinition definition : definitions) {
-            for (AutoRefreshTaskEntry entry : definition.getEntries()) {
-                ScheduledFuture<?> future = scheduleTracked(() -> {
-                    if (enabled.get() && confirmLeader()) {
-                        refreshOne(definition, entry);
-                    }
-                }, 0L, true);
-                immediateFutures.add(future);
+        waitImmediateRefreshTasks(immediateFutures);
+        synchronized (this) {
+            if (confirmLeader(generation)) {
+                scheduleRefreshTasks(false);
             }
         }
-        return immediateFutures;
     }
 
     private void waitImmediateRefreshTasks(List<ScheduledFuture<?>> immediateFutures) {
@@ -168,18 +171,20 @@ public class CachedAutoRefreshManager implements DisposableBean {
     }
 
     void scheduleRound(AutoRefreshTaskDefinition definition) {
-        if (!enabled.get() || !confirmLeader()) {
+        scheduleRound(definition, scheduleGeneration);
+    }
+
+    private void scheduleRound(AutoRefreshTaskDefinition definition, long generation) {
+        if (!confirmLeader(generation)) {
             return;
         }
         List<AutoRefreshTaskEntry> entries = definition.getEntries();
         for (int i = 0; i < entries.size(); i++) {
             AutoRefreshTaskEntry entry = entries.get(i);
             long delay = executionDelay(definition, i, entries.size());
-            scheduleTracked(() -> {
-                if (enabled.get() && confirmLeader()) {
-                    refreshOne(definition, entry);
-                }
-            }, delay, true);
+            if (scheduleEntry(generation, definition, entry, delay) == null) {
+                return;
+            }
         }
     }
 
@@ -239,10 +244,16 @@ public class CachedAutoRefreshManager implements DisposableBean {
             return;
         }
         if (lock.acquireOrRenew()) {
+            heldLease = lock;
             // Resolving args can invoke business code. Do it only after acquisition and
             // check that we still own the lease before publishing the resulting tasks.
             List<AutoRefreshTaskDefinition> scanned = taskSource.get();
-            if (!enabled.get() || !lock.renew()) {
+            if (heldLease != lock) {
+                return; // A reentrant scan changed the registration.
+            }
+            if (!enabled.get() || scanned.isEmpty() || !lock.renew()) {
+                // An empty scan can be transient. Yield to other nodes and retry at
+                // the next election instead of renewing an empty schedule forever.
                 loseLeader();
                 return;
             }
@@ -262,8 +273,8 @@ public class CachedAutoRefreshManager implements DisposableBean {
         return leader.get();
     }
 
-    private synchronized boolean confirmLeader() {
-        if (!leader.get()) {
+    private synchronized boolean confirmLeader(long generation) {
+        if (generation != scheduleGeneration || !enabled.get() || !leader.get()) {
             return false;
         }
         try {
@@ -298,45 +309,40 @@ public class CachedAutoRefreshManager implements DisposableBean {
 
     private void scheduleRefreshTasks(boolean useInitialDelay) {
         cancelRefreshTasks();
+        long generation = scheduleGeneration;
         for (AutoRefreshTaskDefinition definition : definitions) {
             ScheduledFuture<?> future = executor.scheduleWithFixedDelay(
-                    () -> scheduleRound(definition),
+                    () -> scheduleRound(definition, generation),
                     useInitialDelay ? definition.getInitialDelayMillis() : definition.getIntervalMillis(),
                     definition.getIntervalMillis(),
                     TimeUnit.MILLISECONDS);
-            trackRefreshFuture(future);
+            refreshFutures.add(future);
         }
     }
 
-    private ScheduledFuture<?> scheduleTracked(Runnable task, long delayMillis, boolean removeWhenDone) {
+    private synchronized ScheduledFuture<?> scheduleEntry(long generation, AutoRefreshTaskDefinition definition,
+                                                         AutoRefreshTaskEntry entry, long delayMillis) {
+        if (generation != scheduleGeneration || !enabled.get() || !leader.get()) {
+            return null;
+        }
         AtomicReference<ScheduledFuture<?>> holder = new AtomicReference<>();
         Runnable wrapped = () -> {
             refreshThread.set(true);
             try {
-                task.run();
-            } finally {
-                try {
-                    synchronized (refreshFutures) {
-                        if (removeWhenDone) {
-                            refreshFutures.remove(holder.get());
-                        }
-                    }
-                } finally {
-                    refreshThread.remove();
+                if (confirmLeader(generation)) {
+                    refreshOne(definition, entry);
                 }
+            } finally {
+                refreshThread.remove();
+                refreshFutures.remove(holder.get());
             }
         };
-        // A zero-delay task can complete before schedule() returns to the caller.
-        synchronized (refreshFutures) {
-            ScheduledFuture<?> future = executor.schedule(wrapped, delayMillis, TimeUnit.MILLISECONDS);
-            holder.set(future);
-            trackRefreshFuture(future);
-            return future;
-        }
-    }
-
-    private void trackRefreshFuture(ScheduledFuture<?> future) {
+        // Even zero-delay workers must enter confirmLeader on this monitor before
+        // reaching the cleanup above, so tracking is complete when they start.
+        ScheduledFuture<?> future = executor.schedule(wrapped, delayMillis, TimeUnit.MILLISECONDS);
+        holder.set(future);
         refreshFutures.add(future);
+        return future;
     }
 
     private void loseLeader() {
@@ -345,6 +351,7 @@ public class CachedAutoRefreshManager implements DisposableBean {
         }
         cancelRefreshTasks();
         definitions = Collections.emptyList();
+        releaseHeldLease();
     }
 
     private void stopLeadership() {
@@ -353,20 +360,29 @@ public class CachedAutoRefreshManager implements DisposableBean {
             future.cancel(false);
             leadershipFuture = null;
         }
-        boolean wasLeader = leader.getAndSet(false);
+        leader.set(false);
         cancelRefreshTasks();
         definitions = Collections.emptyList();
-        if (wasLeader && leaderLock != null) {
-            try {
-                leaderLock.release();
-            } catch (Exception e) {
-                logger.warn("cached auto refresh leader release failed, ownerToken={}", ownerToken, e);
-            }
-        }
+        releaseHeldLease();
         leaderLock = null;
     }
 
+    private void releaseHeldLease() {
+        if (heldLease != null) {
+            try {
+                // Redis compares the owner token, so a successor's lease is safe
+                // even if this process's lease expired while scanning.
+                heldLease.release();
+                heldLease = null;
+            } catch (Exception e) {
+                // Keep the reference for a later shutdown attempt. TTL is the fallback.
+                logger.warn("cached auto refresh leader release failed, ownerToken={}", ownerToken, e);
+            }
+        }
+    }
+
     private void cancelRefreshTasks() {
+        scheduleGeneration++;
         synchronized (refreshFutures) {
             for (ScheduledFuture<?> future : refreshFutures) {
                 future.cancel(false);

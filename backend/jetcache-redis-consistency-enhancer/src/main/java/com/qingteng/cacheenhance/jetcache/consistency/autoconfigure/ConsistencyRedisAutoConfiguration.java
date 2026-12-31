@@ -24,13 +24,17 @@ import com.qingteng.cacheenhance.jetcache.redis.JetCacheEnhancerRedisService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
 import org.springframework.boot.autoconfigure.AutoConfigureBefore;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.event.EventListenerFactory;
 import org.springframework.core.env.Environment;
+import org.springframework.transaction.config.TransactionManagementConfigUtils;
+import org.springframework.transaction.event.TransactionalEventListenerFactory;
 
 import java.time.Duration;
 import java.util.List;
@@ -63,6 +67,13 @@ public class ConsistencyRedisAutoConfiguration {
     @Bean
     public static ConsistencyJetCacheAdvisorPostProcessorRegistrar consistencyJetCacheAdvisorPostProcessorRegistrar() {
         return new ConsistencyJetCacheAdvisorPostProcessorRegistrar();
+    }
+
+    @Bean
+    public static EventListenerFactory consistencyAfterCommitListenerFactory(
+            @Qualifier(TransactionManagementConfigUtils.TRANSACTIONAL_EVENT_LISTENER_FACTORY_BEAN_NAME)
+            ObjectProvider<TransactionalEventListenerFactory> listenerFactory) {
+        return new AfterCommitListenerFactory(listenerFactory.getIfAvailable());
     }
 
     @Bean

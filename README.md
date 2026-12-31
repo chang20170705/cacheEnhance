@@ -5,7 +5,7 @@
 
 A slow reader fetches A. A writer commits B and updates Redis. Can the reader still overwrite B with A? This JetCache extension checks whether the read snapshot is still valid before it writes a value back.
 
-[Illustrated walkthrough in Chinese](docs/stale-fill-zh.md) · [Protocol and limitations](backend/jetcache-redis-consistency-enhancer/README.md)
+[Illustrated walkthrough in Chinese](docs/stale-fill-zh.md) · [Engineering postmortem and two-JVM lab (Chinese)](docs/consistency-postmortem-zh.md) · [Protocol and limitations](backend/jetcache-redis-consistency-enhancer/README.md)
 
 Reproduce the race from the repository root with JDK 17, Maven and Docker. The script creates and removes a disposable Redis instance.
 
@@ -47,7 +47,7 @@ Main behaviors:
 - `@Cached` miss reads a Redis version/write-marker snapshot before loading, then writes back only when the snapshot is still safe.
 - `@CacheUpdate` opens a write scope before the business method, then uses CAS after commit. If a Spring transaction is still active, it schedules invalidation on commit.
 - Concurrent writes are handled conservatively: when write concurrency is detected, the cache value is deleted instead of risking an incorrect put.
-- `@CacheInvalidate` deletes the cache value and advances the version after the business method and transaction succeed.
+- `@CacheInvalidate` deletes the value and advances the version. If the call throws, `redis.consistency` also evicts eligible keys after transaction completion and propagates the original exception. Use stable arguments for `key` and `condition`. Expressions that depend on `#result` cannot be used for eviction on failure.
 - Direct `put` also enters the version/write-marker protocol.
 - `putIfAbsent` is intentionally not protected by the consistency protocol and logs a warning.
 - JetCache `RefreshCache` is wrapped so refresh writes also follow the consistency protocol.
@@ -251,6 +251,10 @@ The integration tests cover:
 - Fixed-argument auto refresh scanning, leader lease, remove-before-load behavior, and condition filtering.
 
 ## Consistency Boundaries
+
+**Concurrent misses.** With `@CachePenetrationProtect`, waiters on the same cache instance receive a completion signal and read Redis again. A timeout followed by a miss raises `CacheException`. The coordination is local to one JVM. For keys such as `{x}` or `user:{}`, drain in-flight operations and upgrade all instances together because the metadata keys changed. See [upgrade notes](backend/jetcache-redis-consistency-enhancer/README.md#升级注意事项).
+
+**Database load.** Repeated updates or invalidations of the same hot key during a database read can prevent successive cache fills. The application decides whether to cache `null` results. If they remain uncached, later requests may repeat the query. Compare the write and invalidation intervals for each hot key with the time it takes to load that key.
 
 When entering the loader proxy inside an active imperative Spring transaction, computeIfAbsent and loader-backed get/getAll bypass cache hits and shared loads. Raw GET still reads the cache. Writes and removes normally schedule invalidation on commit. If the transaction was suspended and resumed, an additional immediate invalidation covers an independent commit. Account for additional database reads.
 

@@ -5,6 +5,7 @@ import com.alicp.jetcache.CacheBuilder;
 import com.alicp.jetcache.ProxyCache;
 import com.alicp.jetcache.RefreshCache;
 import com.alicp.jetcache.RefreshPolicy;
+import com.alicp.jetcache.SimpleProxyCache;
 import com.alicp.jetcache.anno.CacheConsts;
 import com.alicp.jetcache.anno.CacheType;
 import com.alicp.jetcache.template.CacheBuilderTemplate;
@@ -13,6 +14,9 @@ import com.qingteng.cacheenhance.jetcache.consistency.redis.CasPutMode;
 import com.qingteng.cacheenhance.jetcache.consistency.redis.CasPutOutcome;
 import com.qingteng.cacheenhance.jetcache.consistency.support.InMemoryConsistencyRedisExecutor;
 import com.qingteng.cacheenhance.jetcache.consistency.support.JavaSerialization;
+import com.qingteng.cacheenhance.jetcache.core.CacheConvertContext;
+import com.qingteng.cacheenhance.jetcache.core.CacheConvertPhase;
+import com.qingteng.cacheenhance.jetcache.core.JetCacheEnhancerCacheConverter;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -130,10 +134,60 @@ class ConsistencyCacheManagerTest {
         source.set("v2");
 
         ConsistentRedisCache<String, String> consistentCache = unwrapConsistentCache(cache);
-        byte[] timestampKey = concat(consistentCache.cacheKey("u1"), RefreshCache.TIMESTAMP_KEY_SUFFIX);
-        assertEventually(() -> executor.count("casPut:WRITE_UPDATE") > 0);
+        byte[] timestampKey = VersionKeyGenerator.refreshTimestampKey(consistentCache.cacheKey("u1"));
+        assertEventually(() -> executor.count("casPut:WRITE_UPDATE") > 0 && executor.count("endWrite") > 0);
         assertNull(executor.get(timestampKey));
         cache.close();
+    }
+
+    @Test
+    void configuredLoaderRegistersRefreshForGetAndGetAll() throws Exception {
+        InMemoryConsistencyRedisExecutor executor = new InMemoryConsistencyRedisExecutor();
+        AtomicReference<String> source = new AtomicReference<>("A");
+        Cache<String, String> cache = newManager(executor).getOrCreateCache(QuickConfig
+                .newBuilder(CacheConsts.DEFAULT_AREA, "refreshReads")
+                .cacheType(CacheType.REMOTE)
+                .refreshPolicy(RefreshPolicy.newPolicy(40, TimeUnit.MILLISECONDS)
+                        .refreshLockTimeout(500, TimeUnit.MILLISECONDS)
+                        .stopRefreshAfterLastAccess(3, TimeUnit.SECONDS))
+                .loader(key -> source.get())
+                .build());
+        try {
+            assertEquals("A", cache.get("one"));
+            assertEquals("A", cache.getAll(java.util.Collections.singleton("two")).get("two"));
+            source.set("B");
+            assertEventually(() -> "B".equals(cache.GET("one").getValue())
+                    && "B".equals(cache.GET("two").getValue()));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void customDecoratorCannotHideUnprotectedLoadingWrapper() {
+        JetCacheEnhancerCacheConverter custom = new JetCacheEnhancerCacheConverter() {
+            @Override public int getOrder() { return -1; }
+            @Override public CacheConvertPhase phase() { return CacheConvertPhase.BEFORE_STANDARD_WRAPPERS; }
+            @Override public boolean supports(CacheConvertContext ctx, Cache<?, ?> c) { return true; }
+            @Override public Cache<?, ?> convert(CacheConvertContext ctx, Cache<?, ?> c) {
+                return new SimpleProxyCache<>(c);
+            }
+        };
+        InMemoryConsistencyRedisExecutor redis = new InMemoryConsistencyRedisExecutor();
+        ConsistencyCacheManager manager = newManager(redis);
+        manager.setCacheConverters(java.util.Arrays.asList(custom, new ConsistencyRefreshCacheConverter(),
+                new ConsistencyComputeIfAbsentCacheConverter()));
+        AtomicReference<Cache<String, String>> caller = new AtomicReference<>();
+        Cache<String, String> cache = manager.getOrCreateCache(QuickConfig
+                .newBuilder(CacheConsts.DEFAULT_AREA, "custom-proxy:")
+                .cacheType(CacheType.REMOTE).loader(key -> {
+                    assertTrue(caller.get().PUT((String) key, "B").isSuccess());
+                    return "A";
+                }).build());
+        caller.set(cache);
+        assertEquals("A", cache.get("k"));
+        assertEquals("B", cache.get("k"));
+        assertEquals(1, redis.count("casPut:READ_LOAD"));
     }
 
     private ConsistencyCacheManager newManager(InMemoryConsistencyRedisExecutor executor) {
@@ -153,7 +207,7 @@ class ConsistencyCacheManagerTest {
         builder.getConfig().setExpireAfterWriteInMillis(TimeUnit.MINUTES.toMillis(5));
         builder.getConfig().setValueEncoder(JavaSerialization::serialize);
         builder.getConfig().setValueDecoder(bytes -> JavaSerialization.deserialize((byte[]) bytes));
-        builder.buildFunc(config -> new ConsistentRedisCache<>((ConsistencyRedisCacheConfig<?, ?>) config, executor));
+        builder.getConfig().setRedisExecutor(executor);
         return builder;
     }
 
@@ -164,12 +218,6 @@ class ConsistencyCacheManagerTest {
             current = ((ProxyCache<String, String>) current).getTargetCache();
         }
         return (ConsistentRedisCache<String, String>) current;
-    }
-
-    private static byte[] concat(byte[] first, byte[] second) {
-        byte[] combined = java.util.Arrays.copyOf(first, first.length + second.length);
-        System.arraycopy(second, 0, combined, first.length, second.length);
-        return combined;
     }
 
     private void assertEventually(Condition condition) throws Exception {

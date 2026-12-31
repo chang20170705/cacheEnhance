@@ -34,7 +34,7 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
         counters.computeIfAbsent("readVersion", ignored -> new AtomicInteger()).incrementAndGet();
         VersionEntry entry = versions.compute(new Key(versionKey), (key, old) -> {
             VersionEntry current = old == null || old.isExpired() ? new VersionEntry(0L) : old;
-            current.refresh(versionTtlMillis);
+            current.extend(versionTtlMillis);
             return current;
         });
         return entry.version;
@@ -62,7 +62,7 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
         }
         VersionEntry entry = versions.compute(new Key(versionKey), (key, old) -> {
             VersionEntry current = old == null || old.isExpired() ? new VersionEntry(0L) : old;
-            current.refresh(versionTtlMillis);
+            current.extend(versionTtlMillis);
             return current;
         });
         return new ReadSnapshot(entry.version, hasActiveWrite);
@@ -70,11 +70,19 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
 
     @Override
     public synchronized long incrVersion(byte[] versionKey, long versionTtlMillis) {
+        return increment(versionKey, versionTtlMillis, true);
+    }
+
+    private long increment(byte[] versionKey, long versionTtlMillis, boolean keepValue) {
         counters.computeIfAbsent("incrVersion", ignored -> new AtomicInteger()).incrementAndGet();
         VersionEntry entry = versions.compute(new Key(versionKey), (key, old) -> {
             VersionEntry current = old == null || old.isExpired() ? new VersionEntry(0L) : old;
             current.version = Math.incrementExact(current.version);
-            current.refresh(versionTtlMillis);
+            if (keepValue) {
+                current.extend(versionTtlMillis);
+            } else {
+                current.refresh(versionTtlMillis);
+            }
             return current;
         });
         return entry.version;
@@ -159,7 +167,7 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
         }
         if (mode == CasPutMode.WRITE_UPDATE) {
             values.remove(new Key(cacheKey));
-            incrVersion(versionKey, versionTtlMillis);
+            increment(versionKey, versionTtlMillis, false);
         }
         return CasPutOutcome.VERSION_CONFLICT;
     }
@@ -244,7 +252,7 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
             }
         }
         values.remove(new Key(cacheKey));
-        incrVersion(versionKey, versionTtlMillis);
+        increment(versionKey, versionTtlMillis, false);
         return true;
     }
 
@@ -289,10 +297,16 @@ public class InMemoryConsistencyRedisExecutor implements ConsistencyRedisExecuto
 
     private static final class VersionEntry {
         private long version;
-        private long expireAt = Long.MAX_VALUE;
+        private long expireAt;
 
         private VersionEntry(long version) {
             this.version = version;
+        }
+
+        private void extend(long ttlMillis) {
+            long previous = expireAt;
+            refresh(ttlMillis);
+            expireAt = Math.max(previous, expireAt);
         }
 
         private void refresh(long ttlMillis) {

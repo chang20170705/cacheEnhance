@@ -30,6 +30,8 @@ import java.util.concurrent.TimeUnit;
  */
 public class ConsistentRedisCache<K, V> extends AbstractExternalCache<K, V> {
 
+    // Multiple decorators of this cache must coordinate on the same local map.
+    final LocalLoadCoordinator loads = new LocalLoadCoordinator();
     private final ConsistencyRedisCacheConfig<K, V> config;
     private final ConsistencyCacheOperationService<K, V> operationService;
 
@@ -131,6 +133,10 @@ public class ConsistentRedisCache<K, V> extends AbstractExternalCache<K, V> {
         return operationService.remove(key);
     }
 
+    CacheResult invalidateOnFailure(K key) {
+        return operationService.remove(key, true);
+    }
+
     @Override
     protected CacheResult do_REMOVE_ALL(Set<? extends K> keys) {
         if (keys == null || keys.isEmpty()) {
@@ -158,7 +164,9 @@ public class ConsistentRedisCache<K, V> extends AbstractExternalCache<K, V> {
 
     public byte[] cacheKey(K key) {
         try {
-            return buildKey(key);
+            byte[] physical = buildKey(key);
+            VersionKeyGenerator.validateCacheKey(physical, config);
+            return physical;
         } catch (Exception e) {
             throw new IllegalArgumentException("failed to build redis cache key: " + key, e);
         }

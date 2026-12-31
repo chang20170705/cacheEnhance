@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -19,15 +20,22 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
+import org.springframework.transaction.support.AbstractPlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.io.IOException;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -95,6 +103,25 @@ class TransactionReviewTest {
     private CacheManager cacheManager;
     @Autowired
     private DataSourceTransactionManager tx;
+    @Autowired
+    private ApplicationEventPublisher events;
+
+    public static class UserKey {
+        public String id;
+
+        UserKey(String id) {
+            this.id = id;
+        }
+    }
+
+    static class EvictUser {
+        final String id;
+        CacheResultCode outcome;
+
+        EvictUser(String id) {
+            this.id = id;
+        }
+    }
 
     public static class Query {
         @Autowired
@@ -137,6 +164,13 @@ class TransactionReviewTest {
         private JdbcTemplate db;
         @Autowired
         private Query query;
+        @Autowired
+        private CacheManager cacheManager;
+
+        @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+        public void evictCommittedUser(EvictUser request) {
+            request.outcome = cacheManager.getCache(USER_CACHE).REMOVE(request.id).getResultCode();
+        }
 
         private void change(String id) {
             assertTrue(TransactionSynchronizationManager.isActualTransactionActive());
@@ -158,10 +192,129 @@ class TransactionReviewTest {
             return select(db, id);
         }
 
+        @CacheUpdate(name = USER_CACHE, key = "#id", value = "#result")
+        @Transactional
+        public String returnAfterRollbackOnly(String id) {
+            assertEquals(1, db.update("update items set label='B' where id=?", id));
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+            return select(db, id);
+        }
+
+        @CacheUpdate(name = USER_CACHE, key = "#id", value = "#result")
+        @Transactional(propagation = Propagation.REQUIRES_NEW)
+        public String rollbackIndependentUpdate(String id) {
+            return returnAfterRollbackOnly(id);
+        }
+
+        @CacheInvalidate(name = USER_CACHE, key = "#id")
+        @Transactional
+        public void invalidateAndReturnAfterRollbackOnly(String id) {
+            change(id);
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+        }
+
+        @CacheUpdate(name = USER_CACHE, key = "#id", value = "#result")
+        @Transactional
+        public String checkedUpdateFailure(String id, IOException failure) throws IOException {
+            change(id);
+            throw failure;
+        }
+
+        @CacheUpdate(name = USER_CACHE, key = "#id", value = "#result")
+        @Transactional(rollbackFor = IOException.class)
+        public String checkedUpdateRollback(String id, IOException failure) throws IOException {
+            return checkedUpdateFailure(id, failure);
+        }
+
+        @CacheUpdate(name = USER_CACHE, key = "#id", value = "#result")
+        @Transactional
+        public String updateWithFailingCallback(String id, RuntimeException failure) {
+            failAfterCommit(id, failure);
+            return select(db, id);
+        }
+
+        @CacheUpdate(name = USER_CACHE, key = "#key.id", value = "#result")
+        @Transactional
+        public String updateMutable(UserKey key, String newId) {
+            String original = key.id;
+            change(original);
+            key.id = newId;
+            return select(db, original);
+        }
+
+        @CacheUpdate(name = USER_CACHE, key = "#id", value = "#result.missing")
+        @Transactional
+        public String updateWithInvalidValueExpression(String id) {
+            change(id);
+            return select(db, id);
+        }
+
+        @CacheUpdate(name = USER_CACHE, key = "#ids", value = "#result", multi = true)
+        @Transactional
+        public String[] updateWithIncompleteResult(String[] ids) {
+            for (String id : ids) {
+                change(id);
+            }
+            return new String[]{"B"};
+        }
+
+        @CacheUpdate(name = USER_CACHE, key = "#ids", value = "#result", multi = true)
+        @Transactional
+        public String[] updatePair(String[] ids, boolean reorder) {
+            change(ids[0]);
+            assertEquals(1, db.update("update items set label='C' where id=?", ids[1]));
+            if (reorder) {
+                String first = ids[0];
+                ids[0] = ids[1];
+                ids[1] = first;
+            }
+            return new String[]{"B", "C"};
+        }
+
         @CacheInvalidate(name = USER_CACHE, key = "#id")
         @Transactional
         public void changeAndInvalidate(String id) {
             change(id);
+        }
+
+        @CacheInvalidate(name = USER_CACHE, key = "#id")
+        @Transactional
+        public void invalidateThenThrow(String id, IOException failure) throws IOException {
+            change(id);
+            throw failure;
+        }
+
+        @CacheInvalidate(name = USER_CACHE, key = "#id")
+        @Transactional(rollbackFor = IOException.class)
+        public void invalidateWithCheckedRollback(String id, IOException failure) throws IOException {
+            change(id);
+            throw failure;
+        }
+
+        @CacheInvalidate(name = USER_CACHE, key = "#id")
+        @Transactional
+        public void invalidateAndRollback(String id) {
+            change(id);
+            throw new IllegalStateException("rollback");
+        }
+
+        @CacheInvalidate(name = USER_CACHE, key = "#id")
+        @Transactional
+        public void failAfterCommit(String id, RuntimeException failure) {
+            change(id);
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    throw failure;
+                }
+            });
+        }
+
+        @CacheInvalidate(name = "review-nested:", key = "#id")
+        @Transactional(propagation = Propagation.REQUIRES_NEW)
+        public void independentCommitThenThrow(String id) throws IOException {
+            change(id);
+            throw new IOException("committed");
         }
 
         @CacheUpdate(name = USER_CACHE, key = "#id", value = "#result")
@@ -244,7 +397,174 @@ class TransactionReviewTest {
         assertEquals("A", query.read(id));
         assertEquals("B", writer.changeAndReturn(id));
         assertEquals("B", select(db, id));
+        assertEquals("B", sharedUser(id), "A clean commit should publish its value");
         assertEquals("B", query.read(id));
+    }
+
+    @Test
+    void normalReturnAfterRollbackOnlyDoesNotPublish() {
+        String id = primeUser();
+        assertEquals("B", writer.returnAfterRollbackOnly(id));
+        assertEquals("A", select(db, id));
+        assertEquals("A", sharedUser(id));
+        assertEquals("B", writer.changeAndReturn(id));
+        assertEquals("B", sharedUser(id), "Rollback leaked an owner or transaction state");
+    }
+
+    @Test
+    void independentRollbackDoesNotInvalidateBeforeOrAfterOuterCommit() {
+        String id = primeUser();
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            assertEquals("B", writer.rollbackIndependentUpdate(id));
+            assertEquals("A", sharedUser(id));
+        });
+        assertEquals("A", select(db, id));
+        assertEquals("A", sharedUser(id));
+    }
+
+    @Test
+    void transactionWithoutSynchronizationCannotProveCommit() {
+        String id = primeUser();
+        int previous = tx.getTransactionSynchronization();
+        try {
+            tx.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
+            assertEquals("B", writer.returnAfterRollbackOnly(id));
+        } finally {
+            tx.setTransactionSynchronization(previous);
+        }
+        assertEquals("A", select(db, id));
+        String cached = sharedUser(id);
+        assertTrue(cached == null || "A".equals(cached), "Unknown outcome published a rolled-back value");
+    }
+
+    @Test
+    void normalInvalidationAfterRollbackOnlyIsDiscarded() {
+        String id = primeUser();
+        writer.invalidateAndReturnAfterRollbackOnly(id);
+        assertEquals("A", select(db, id));
+        assertEquals("A", sharedUser(id));
+    }
+
+    @Test
+    void checkedUpdateFailureInvalidatesCommittedValue() {
+        String id = primeUser();
+        IOException failure = new IOException("checked failure");
+        assertSame(failure, assertThrows(IOException.class, () -> writer.checkedUpdateFailure(id, failure)));
+        assertCommittedAndReloadable(id);
+    }
+
+    @Test
+    void checkedUpdateFailureWithRollbackForPreservesOriginal() {
+        String id = primeUser();
+        IOException failure = new IOException("checked failure");
+        assertSame(failure, assertThrows(IOException.class, () -> writer.checkedUpdateRollback(id, failure)));
+        assertEquals("A", select(db, id));
+        assertEquals("A", sharedUser(id));
+    }
+
+    @Test
+    void checkedUpdateFailureWaitsForActualOuterCommit() {
+        String id = primeUser();
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            assertThrows(IOException.class, () -> writer.checkedUpdateFailure(id, new IOException()));
+            assertEquals("A", sharedUser(id));
+        });
+        assertCommittedAndReloadable(id);
+    }
+
+    @Test
+    void failedAfterCommitCallbackInvalidatesOriginalUpdateKey() {
+        String id = primeUser();
+        IllegalStateException failure = new IllegalStateException("afterCommit failed");
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> writer.updateWithFailingCallback(id, failure)));
+        assertCommittedAndReloadable(id);
+    }
+
+    @Test
+    void mutableKeyInvalidatesOnlyTheOriginalPhysicalKey() {
+        String id = primeUser();
+        String other = primeUser();
+        assertEquals("B", writer.updateMutable(new UserKey(id), other));
+        assertEquals("A", sharedUser(other), "Final key points to an unrelated row");
+        assertCommittedAndReloadable(id);
+    }
+
+    @Test
+    void failedValueExpressionInvalidatesOriginalKey() {
+        String id = primeUser();
+        assertEquals("B", writer.updateWithInvalidValueExpression(id));
+        assertCommittedAndReloadable(id);
+    }
+
+    @Test
+    void incompleteBatchInvalidatesEveryOriginalKey() {
+        String first = primeUser();
+        String second = primeUser();
+        assertEquals(1, writer.updateWithIncompleteResult(new String[]{first, second}).length);
+        assertCommittedAndReloadable(first);
+        assertCommittedAndReloadable(second);
+    }
+
+    @Test
+    void reorderedBatchMustNotSwapValuesBetweenRows() {
+        String first = primeUser();
+        String second = primeUser();
+        writer.updatePair(new String[]{first, second}, true);
+        assertEquals("B", select(db, first));
+        assertEquals("C", select(db, second));
+        assertNull(sharedUser(first));
+        assertNull(sharedUser(second));
+        assertEquals("B", query.read(first));
+        assertEquals("C", query.read(second));
+    }
+
+    @Test
+    void stableBatchStillPublishesBothValues() {
+        String first = primeUser();
+        String second = primeUser();
+        writer.updatePair(new String[]{first, second}, false);
+        assertEquals("B", sharedUser(first));
+        assertEquals("C", sharedUser(second));
+    }
+
+    @Test
+    void afterCommitListenerCanEvictWithoutActiveSynchronization() {
+        String id = primeUser();
+        EvictUser request = new EvictUser(id);
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            assertEquals(1, db.update("update items set label='B' where id=?", id));
+            events.publishEvent(request);
+            assertNull(request.outcome);
+            assertEquals("A", sharedUser(id));
+        });
+        assertEquals(CacheResultCode.SUCCESS, request.outcome);
+        assertCommittedAndReloadable(id);
+    }
+
+    @Test
+    void afterCommitListenerIsSkippedOnRollback() {
+        String id = primeUser();
+        EvictUser request = new EvictUser(id);
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            assertEquals(1, db.update("update items set label='B' where id=?", id));
+            events.publishEvent(request);
+            status.setRollbackOnly();
+        });
+        assertNull(request.outcome);
+        assertEquals("A", select(db, id));
+        assertEquals("A", sharedUser(id));
+    }
+
+    @Test
+    void inactiveSynchronizationAloneIsNotEvidenceOfCommit() {
+        String id = primeUser();
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            assertEquals(CacheResultCode.FAIL, cacheManager.getCache(USER_CACHE).REMOVE(id).getResultCode());
+        } finally {
+            TransactionSynchronizationManager.setActualTransactionActive(false);
+        }
+        assertEquals("A", sharedUser(id));
     }
 
     @Test
@@ -342,6 +662,90 @@ class TransactionReviewTest {
             assertTrue(visible == null || "A".equals(visible), "Exposed an uncommitted update");
         });
         assertCommittedAndReloadable(id);
+    }
+
+    @Test
+    void checkedExceptionAfterSuccessfulWriteEvictsAndPropagates() {
+        String id = primeUser();
+        IOException failure = new IOException("business failure");
+        assertSame(failure, assertThrows(IOException.class, () -> writer.invalidateThenThrow(id, failure)));
+        assertCommittedAndReloadable(id);
+    }
+
+    @Test
+    void afterCommitFailureEvictsAndPropagates() {
+        String id = primeUser();
+        IllegalStateException failure = new IllegalStateException("after commit");
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> writer.failAfterCommit(id, failure)));
+        assertCommittedAndReloadable(id);
+    }
+
+    @Test
+    void checkedFailureWithRollbackForEvictsAndReloadsOriginalValue() {
+        String id = primeUser();
+        IOException failure = new IOException("checked rollback");
+        assertSame(failure, assertThrows(IOException.class, () -> writer.invalidateWithCheckedRollback(id, failure)));
+        assertEquals("A", select(db, id));
+        assertNull(sharedUser(id));
+        assertEquals("A", query.read(id));
+        assertEquals("A", sharedUser(id));
+    }
+
+    @Test
+    void failedWriteEvictsEvenWhenItsLocalTransactionRollsBack() {
+        String id = primeUser();
+        assertThrows(IllegalStateException.class, () -> writer.invalidateAndRollback(id));
+        assertEquals("A", select(db, id));
+        assertNull(sharedUser(id));
+        assertEquals("A", query.read(id));
+    }
+
+    @Test
+    void failedWriteWaitsForOuterCommitBeforeEviction() {
+        String id = primeUser();
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            IOException failure = new IOException("caught by caller");
+            assertSame(failure, assertThrows(IOException.class, () -> writer.invalidateThenThrow(id, failure)));
+            assertEquals("A", sharedUser(id));
+        });
+        assertCommittedAndReloadable(id);
+    }
+
+    @Test
+    void exceptionalInvalidationStillRunsAfterOuterRollback() {
+        String id = primeUser();
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            assertThrows(IOException.class, () -> writer.invalidateThenThrow(id, new IOException()));
+            assertEquals("A", sharedUser(id));
+            status.setRollbackOnly();
+        });
+        assertEquals("A", select(db, id));
+        assertNull(sharedUser(id));
+        assertEquals("A", query.read(id));
+    }
+
+    @Test
+    void exceptionalInvalidationFencesAnAlreadyRunningLoaderEvenOnAnEmptyKey() {
+        String id = seed();
+        assertEquals("A", query.readWithHook(id, () ->
+                CompletableFuture.runAsync(() -> assertThrows(IOException.class,
+                        () -> writer.independentCommitThenThrow(id))).join()));
+        assertEquals("B", select(db, id));
+        assertNull(cacheManager.getCache("review-nested:").get(id), "Stale load repopulated Redis");
+        assertEquals("B", query.readWithHook(id, () -> {}));
+    }
+
+    @Test
+    void independentCommitWithExceptionEvictsBeforeOuterRollback() {
+        String id = seed();
+        assertEquals("A", query.readWithHook(id, () -> {}));
+        new TransactionTemplate(tx).executeWithoutResult(status -> {
+            assertThrows(IOException.class, () -> writer.independentCommitThenThrow(id));
+            assertNull(cacheManager.getCache("review-nested:").get(id));
+            status.setRollbackOnly();
+        });
+        assertEquals("B", select(db, id));
+        assertEquals("B", query.readWithHook(id, () -> {}));
     }
 
     @Test

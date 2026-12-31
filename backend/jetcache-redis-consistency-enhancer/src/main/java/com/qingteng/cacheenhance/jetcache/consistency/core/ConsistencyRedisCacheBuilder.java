@@ -1,5 +1,7 @@
 package com.qingteng.cacheenhance.jetcache.consistency.core;
 
+import com.alicp.jetcache.Cache;
+import com.alicp.jetcache.LoadingCache;
 import com.alicp.jetcache.redis.lettuce.RedisLettuceCacheBuilder;
 
 import java.time.Duration;
@@ -7,7 +9,25 @@ import java.time.Duration;
 public class ConsistencyRedisCacheBuilder<T extends ConsistencyRedisCacheBuilder<T>> extends RedisLettuceCacheBuilder<T> {
 
     protected ConsistencyRedisCacheBuilder() {
-        buildFunc(config -> new ConsistentRedisCache<>((ConsistencyRedisCacheConfig<?, ?>) config));
+        buildFunc(config -> buildProtected((ConsistencyRedisCacheConfig<?, ?>) config));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <K, V> Cache<K, V> buildProtected(ConsistencyRedisCacheConfig<K, V> buildConfig) {
+        // AbstractCacheBuilder.buildCache is final. It passes a per-build clone, then
+        // installs JetCache's own loading wrapper if that clone still has a loader.
+        ConsistencyRedisCacheConfig<K, V> config = buildConfig;
+        if (buildConfig.getLoader() != null) {
+            config = (ConsistencyRedisCacheConfig<K, V>) buildConfig.clone();
+            buildConfig.setLoader(null);
+        }
+        Cache<K, V> cache = new ConsistentRedisCache<>(config);
+        if (config.getRefreshPolicy() != null) {
+            cache = new ConsistencyRefreshCache<>(cache);
+        } else if (config.getLoader() != null) {
+            cache = new LoadingCache<>(cache);
+        }
+        return new ConsistencyComputeIfAbsentCache<>(cache);
     }
 
     @Override
