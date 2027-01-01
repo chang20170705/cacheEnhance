@@ -5,7 +5,7 @@
 
 数据库和 Redis 都已经写入 B，一个先读到 A 的慢请求却把 Redis 改回了 A。这个组件给 JetCache 的回填增加一次版本检查，阻止这个旧值继续影响后来的请求。
 
-[图解与实验](docs/stale-fill-zh.md) · [技术复盘与双 JVM 实验](docs/consistency-postmortem-zh.md) · [事务和并发边界](backend/jetcache-redis-consistency-enhancer/README.md)
+[图解与实验](docs/stale-fill-zh.md) · [技术复盘与多 JVM 实验](docs/consistency-postmortem-zh.md) · [事务和并发边界](backend/jetcache-redis-consistency-enhancer/README.md)
 
 在仓库根目录用 JDK 17、Maven 和 Docker 运行对照实验。脚本创建临时 Redis，退出时自动清理。
 
@@ -226,7 +226,17 @@ public class UserRefreshArgs {
 
 ## 构建和测试
 
-执行全部模块测试：
+发布前建议在仓库根目录运行完整验证。需要 JDK 17、Maven、Python 3.8 及以上版本和本地 Docker。
+
+```sh
+python3 scripts/verify.py --mutations
+```
+
+脚本先启动临时 Redis 做干净构建，逐个检查本轮 `*Test.java` 对应的 Surefire 报告。缺少报告、报告来自旧构建、有跳过或失败的用例都会终止验证。基线包含脚本故障注入、可重放的 Spring/H2 事务、1,700 条时序的模型比对和双 JVM、四 JVM 并发实验。
+
+加上 `--mutations` 后，脚本再对临时副本逐个注入 18 种 Java 和 Lua 错误，检查对应的测试能否因预期断言而失败。报告保存在 `backend/JetCacheEnhancerProject/target/mutations.csv`。只跑正常版本可以省略这个参数。[查看测试设计与失败重放方法](docs/verification-zh.md)
+
+如果只需要运行 Maven 模块测试，可以执行下面的命令。
 
 ```bash
 ./scripts/test-with-redis.sh clean verify

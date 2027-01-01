@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class CachedAutoRefreshManager implements DisposableBean {
 
@@ -40,6 +41,7 @@ public class CachedAutoRefreshManager implements DisposableBean {
     private final List<ScheduledFuture<?>> refreshFutures = Collections.synchronizedList(new ArrayList<>());
     private final Set<RunningKey> runningKeys = ConcurrentHashMap.newKeySet();
     private final ThreadLocal<Boolean> refreshThread = ThreadLocal.withInitial(() -> false);
+    private final ReentrantLock manualRefreshLock = new ReentrantLock();
     private volatile List<AutoRefreshTaskDefinition> definitions = Collections.emptyList();
     private Supplier<List<AutoRefreshTaskDefinition>> taskSource;
     private volatile ScheduledFuture<?> leadershipFuture;
@@ -114,6 +116,25 @@ public class CachedAutoRefreshManager implements DisposableBean {
     }
 
     public void refreshNow() {
+        // Serialise manual rounds separately from the monitor used by workers and lease renewal.
+        // Cancelling a running Future with cancel(false) wakes its caller before the load finishes.
+        boolean inline = Boolean.TRUE.equals(refreshThread.get());
+        if (inline) {
+            // A worker must never wait for the round that is waiting for this worker.
+            if (!manualRefreshLock.tryLock()) {
+                return;
+            }
+        } else {
+            manualRefreshLock.lock();
+        }
+        try {
+            runManualRefresh(inline);
+        } finally {
+            manualRefreshLock.unlock();
+        }
+    }
+
+    private void runManualRefresh(boolean inline) {
         final long generation;
         final List<AutoRefreshTaskDefinition> snapshot;
         synchronized (this) {
@@ -126,7 +147,6 @@ public class CachedAutoRefreshManager implements DisposableBean {
         }
 
         // Never wait for workers or call business code while holding the manager monitor.
-        boolean inline = Boolean.TRUE.equals(refreshThread.get());
         List<ScheduledFuture<?>> immediateFutures = new ArrayList<>();
         for (AutoRefreshTaskDefinition definition : snapshot) {
             for (AutoRefreshTaskEntry entry : definition.getEntries()) {

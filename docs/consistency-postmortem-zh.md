@@ -176,9 +176,9 @@ Redis Cluster 要求一次 Lua 涉及的键位于同一个槽。旧规则给普�
 
 键的存活时间同样重要。例如，一个两小时有效的缓存值，遇到一次短 TTL 更新后该事务回滚。旧值继续存活，此时不能因为短写曾经登记就缩短版本的有效期。读快照和写开始会保留已有的较长或永久版本期限。对应的[元数据隔离实验](../backend/jetcache-redis-consistency-enhancer/src/test/java/com/qingteng/cacheenhance/jetcache/consistency/integration/RedisMetadataIsolationTest.java)检查了实际 Redis TTL。
 
-## 5. 在两个 JVM 上复现
+## 5. 在多个 JVM 上复现
 
-准备 JDK 17、Maven、Python 3.8 或以上和本地 Docker。从仓库根目录执行。第一步在临时 Redis 上跑完整测试并编译实验依赖，第二步比对每条时序，第三步单独启动一个启用集群模式的临时 Redis 和两个独立 JVM。
+准备 JDK 17、Maven、Python 3.8 或以上和本地 Docker。在仓库根目录运行 `python3 scripts/verify.py`，脚本会拒绝缺失、过期、空白或含跳过项的测试报告。若需要单步定位问题，可以分别运行下面三条命令。第一步在临时 Redis 上跑完整测试并编译实验依赖，第二步比对每条时序，第三步在启用集群模式的单节点 Redis 上验证独立的读写进程。
 
 ```sh
 ./scripts/test-with-redis.sh -Dmaven.compiler.release=8 clean verify
@@ -191,7 +191,19 @@ python3 docs/experiments/run-cross-jvm.py
 
 **实验一，另一个进程能否阻止旧回填？** 读进程让六个键各有一个尚未完成的旧请求。写进程依次写入 B、验证 B、执行失效后退出。读进程再为每个键启动一个等待者，确认它们都在等旧加载，才放行旧请求。这里用可控的 loader 提供 A 和 B，验证跨进程的 Redis 版本和进程内的等待逻辑。真实 SQL 和事务在前面的 Spring、H2 测试中单独验证。
 
+**对照实验，单独删除能否阻止旧回填？** 先写 B 再删除会推进两次版本。仅凭上面的结果，无法识别“写入正常推进版本，但删除退化成普通 DEL”的错误。因此第二轮保留相同的六个物理键，给每个键的值加上键名，并逐键统计回源次数。
+
+| 写进程的操作 | 键 | 等待者的预期结果 |
+| --- | --- | --- |
+| 只删除，开始时缓存为空 | `x`、`user:{42}` | 旧回填被拒绝，各重新加载一次 B |
+| 只写 B | `user:{}` | R1 尚未结束时 R2 已命中 B，零次回源 |
+| 无操作 | `{x}`、`user:a}b`、`~t{x}` | R1 正常回填 A，R2 命中 A，零次回源 |
+
+`x` 与 `{x}` 落在同一个槽。只改前者，能查出两者意外共用版本键的问题。若两个键都做相同的写入，错误可能被掩盖。
+
 **实验二，同进程会回源多少次？** 每轮换一个空键，让 24 个线程同时读它。loader 返回可缓存值，期间无写入和失效。每一轮都断言实际加载次数恰好增加 1，共跑 40 轮。
+
+**实验三，两个写事务交错，谁能留下值？** 四个进程共用 `race:{shared}`。第一个读进程先取到 A，B 和 C 两个写进程依次登记。分别让 B、C 先提交，第二个读进程在两次提交之间回源，两个写进程最后以提交的反序结束缓存操作。提交以原子替换文件模拟，实验还会检查每个写标记的身份，以及写入失败的具体原因。重叠写入让两个候选值都失去发布资格。此时 Redis 必须为空，且下一次回源要能恢复正确值。
 
 本次运行的关键输出如下。
 
@@ -199,6 +211,9 @@ python3 docs/experiments/run-cross-jvm.py
 Model and Redis histories agree: 1700
 PROBE Writer JVM published B then invalidated all six keys
 PROBE Reader JVM 6/6: R1=A, R2=B, Redis=B, one reload per key
+PROBE Controls 6/6: REMOVE-only=2, PUT-only=1, untouched=3
+PROBE 4 JVMs key=race:{shared} begin=BC commit=BC finish=CB owners=0/1/2/1/0 R1=A R2=B staleFill=miss reloads=1 truth=hit=C
+PROBE 4 JVMs key=race:{shared} begin=BC commit=CB finish=BC owners=0/1/2/1/0 R1=A R2=C staleFill=miss reloads=1 truth=hit=B
 PROBE 40 waves x 24 requests, 40 actual loads
 ```
 
@@ -206,9 +221,18 @@ PROBE 40 waves x 24 requests, 40 actual loads
 | --- | --- | --- |
 | [1,700 组时序](experiments/cache_fill_model.py) | 单键、初始为空、一次读与一至两次成功写的枚举中，最终缓存为空或与主库一致，写标记清零 | 任意数量请求、故障、淘汰、进程崩溃 |
 | 两个 JVM，六种物理键 | 另一个进程的失效能拦住旧回填。普通键、标签键和特殊括号键在集群模式下均能执行脚本 | 多节点故障转移、迁槽和网络分区 |
+| 四个 JVM、两个提交顺序 | 写标记从 0 增至 2 再归零，旧读与中间读均未污染缓存，最后各回源一次 | 此处使用文件模拟提交，Spring/H2 事务由另一组测试验证 |
 | 同一缓存实例中的 960 次读取 | 本次无冲突、可缓存的场景中只调用了 40 次 loader | 跨进程只查一次库、持续失效时的回源上限、线上吞吐量 |
 
 要验证测试是否有识别错误的能力，还可以观察 Python 模型的对照组。只关闭读版本检查，一读两写的 1,680 种排列中有 88 种留下旧值。只关闭读快照的活跃写检查，一读一写的 20 种排列中有 1 种留下旧值。这些是模型反例，实验脚本不会关闭生产代码的保护。
+
+### 怎样避免测试自己把故障修好
+
+- 验证自动刷新时，先检查加载计数和不带 loader 的 `GET`。如果先调业务查询，测试本身可能补回漏掉的缓存值。
+- 验证事务回滚时，使用独立连接检查真实 H2 状态，直接读共享缓存和 Redis 写标记。下一次业务读取可能掩盖误删，也看不出残留的写标记。
+- 验证并发时序时，测试在前一步 Redis 命令返回后才放行下一步。枚举器根据读写区间是否重叠，检查每次读写结果和最终版本。强制所有回填都失败也不能通过。数据库寄存器、真实 Spring 事务与 Redis 的测试范围各不相同。
+
+还可以运行 `python3 scripts/verify.py --mutations`，对临时副本执行有针对性的错误注入。有关脚本执行到一半报错、失效重试和 18 个变异的判定规则，见[验证与复现指南](verification-zh.md)。
 
 ## 6. 接入前先核对这四件事
 

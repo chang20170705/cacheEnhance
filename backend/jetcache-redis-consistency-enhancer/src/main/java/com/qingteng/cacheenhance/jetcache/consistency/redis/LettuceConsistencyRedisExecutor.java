@@ -5,10 +5,15 @@ import com.qingteng.cacheenhance.jetcache.redis.JetCacheEnhancerRedisService;
 import com.qingteng.cacheenhance.jetcache.redis.RedisScriptOutput;
 import com.qingteng.cacheenhance.jetcache.redis.lettuce.LettuceJetCacheEnhancerRedisService;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor {
+
+    private static final Logger logger = LoggerFactory.getLogger(LettuceConsistencyRedisExecutor.class);
 
     // A snapshot or cancelled write can leave a longer-lived value in place.
     // Read PTTL before SET/INCR to distinguish a missing version (-2) from a permanent one (-1).
@@ -209,18 +214,31 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
                                     long writeMarkerTimeoutMillis,
                                     long writeMarkerKeyTtlMillis,
                                     long versionTtlMillis) {
-        Object result = redisService.eval(BEGIN_WRITE_SCRIPT, RedisScriptOutput.MULTI,
-                new byte[][]{versionKey, writeMarkerKey},
-                toBytes(versionTtlMillis),
-                ownerId.getBytes(StandardCharsets.UTF_8),
-                toBytes(nowMillis),
-                toBytes(writeMarkerTimeoutMillis),
-                toBytes(writeMarkerKeyTtlMillis));
-        if (!(result instanceof List) || ((List<?>) result).size() < 2) {
-            throw new IllegalStateException("unexpected beginWrite result: " + result);
+        try {
+            Object result = redisService.eval(BEGIN_WRITE_SCRIPT, RedisScriptOutput.MULTI,
+                    new byte[][]{versionKey, writeMarkerKey},
+                    toBytes(versionTtlMillis),
+                    ownerId.getBytes(StandardCharsets.UTF_8),
+                    toBytes(nowMillis),
+                    toBytes(writeMarkerTimeoutMillis),
+                    toBytes(writeMarkerKeyTtlMillis));
+            if (!(result instanceof List) || ((List<?>) result).size() < 2) {
+                throw new IllegalStateException("unexpected beginWrite result: " + result);
+            }
+            List<?> values = (List<?>) result;
+            return new WriteSnapshot(parseLong(values.get(0)), parseLong(values.get(1)) > 0L);
+        } catch (RuntimeException failure) {
+            // Redis may have installed our unique token before the response was lost.
+            // There is no WriteSnapshot for the caller to clean up yet. Never replay BEGIN.
+            try {
+                endWrite(writeMarkerKey, ownerId, nowMillis, writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis);
+            } catch (RuntimeException cleanup) {
+                if (cleanup != failure) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            throw failure;
         }
-        List<?> values = (List<?>) result;
-        return new WriteSnapshot(parseLong(values.get(0)), parseLong(values.get(1)) > 0L);
     }
 
     @Override
@@ -269,13 +287,12 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
                             long nowMillis,
                             long writeMarkerTimeoutMillis,
                             long writeMarkerKeyTtlMillis) {
-        Object result = redisService.eval(END_WRITE_SCRIPT, RedisScriptOutput.INTEGER,
+        return evalCleanup(END_WRITE_SCRIPT,
                 new byte[][]{writeMarkerKey},
                 ownerId.getBytes(StandardCharsets.UTF_8),
                 toBytes(nowMillis),
                 toBytes(writeMarkerTimeoutMillis),
                 toBytes(writeMarkerKeyTtlMillis));
-        return parseLong(result) == 1L;
     }
 
     @Override
@@ -303,14 +320,13 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
                                          long nowMillis,
                                          long writeMarkerTimeoutMillis,
                                          long writeMarkerKeyTtlMillis) {
-        Object result = redisService.eval(INVALIDATE_SCRIPT, RedisScriptOutput.INTEGER,
+        return evalCleanup(INVALIDATE_SCRIPT,
                 new byte[][]{cacheKey, versionKey, writeMarkerKey},
                 toBytes(versionTtlMillis),
                 toBytes(nowMillis),
                 toBytes(writeMarkerTimeoutMillis),
                 toBytes(writeMarkerKeyTtlMillis),
                 ownerId.getBytes(StandardCharsets.UTF_8));
-        return parseLong(result) == 1L;
     }
 
     @Override
@@ -321,18 +337,40 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
                               long nowMillis,
                               long writeMarkerTimeoutMillis,
                               long writeMarkerKeyTtlMillis) {
-        Object result = redisService.eval(INVALIDATE_SCRIPT, RedisScriptOutput.INTEGER,
+        return evalCleanup(INVALIDATE_SCRIPT,
                 new byte[][]{cacheKey, versionKey, writeMarkerKey},
                 toBytes(versionTtlMillis),
                 toBytes(nowMillis),
                 toBytes(writeMarkerTimeoutMillis),
                 toBytes(writeMarkerKeyTtlMillis));
-        return parseLong(result) == 1L;
     }
 
     @Override
     public boolean putIfAbsent(byte[] cacheKey, byte[] value, long cacheTtlMillis) {
         return redisService.setNxPx(cacheKey, value, cacheTtlMillis);
+    }
+
+    // Only retry operations that remove a token or invalidate a value. If Redis executed
+    // the first invalidation, a second one can advance the version again and cost a miss.
+    // A CAS, a business write or an unversioned DEL cannot safely use this retry.
+    private boolean evalCleanup(byte[] script, byte[][] keys, byte[]... args) {
+        try {
+            return parseLong(redisService.eval(script, RedisScriptOutput.INTEGER, keys, args)) == 1L;
+        } catch (RuntimeException first) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw first;
+            }
+            logger.warn("Retrying Redis {} once after {}", script == END_WRITE_SCRIPT ? "owner release" : "invalidation",
+                    first.getClass().getSimpleName());
+            try {
+                return parseLong(redisService.eval(script, RedisScriptOutput.INTEGER, keys, args)) == 1L;
+            } catch (RuntimeException retry) {
+                if (retry != first) {
+                    first.addSuppressed(retry);
+                }
+                throw first;
+            }
+        }
     }
 
     private static byte[] toBytes(long value) {

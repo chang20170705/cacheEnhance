@@ -5,7 +5,7 @@
 
 A slow reader fetches A. A writer commits B and updates Redis. Can the reader still overwrite B with A? This JetCache extension checks whether the read snapshot is still valid before it writes a value back.
 
-[Illustrated walkthrough in Chinese](docs/stale-fill-zh.md) · [Engineering postmortem and two-JVM lab (Chinese)](docs/consistency-postmortem-zh.md) · [Protocol and limitations](backend/jetcache-redis-consistency-enhancer/README.md)
+[Illustrated walkthrough in Chinese](docs/stale-fill-zh.md) · [Engineering postmortem and multi-JVM lab (Chinese)](docs/consistency-postmortem-zh.md) · [Protocol and limitations](backend/jetcache-redis-consistency-enhancer/README.md)
 
 Reproduce the race from the repository root with JDK 17, Maven and Docker. The script creates and removes a disposable Redis instance.
 
@@ -226,7 +226,17 @@ public class UserRefreshArgs {
 
 ## Build and Test
 
-Run all module tests:
+For a release check, use JDK 17, Maven, Python 3.8 or later and local Docker.
+
+```sh
+python3 scripts/verify.py --mutations
+```
+
+The clean build uses disposable Redis and checks each test class for a fresh, nonempty report with no failures or skips. It exercises injected script failures, replayable Spring/H2 transactions, 1,700 histories checked against a separate model, and races across two and four JVMs.
+
+With `--mutations`, the runner then injects [18 specific Java and Lua faults](scripts/mutations.py) in isolated copies. Each must trigger its designated assertion. See `backend/JetCacheEnhancerProject/target/mutations.csv` for the results. Omit the flag to run just the unmodified code. [Reproduction guide (Chinese)](docs/verification-zh.md)
+
+To run just the Maven module tests, use the following command.
 
 ```bash
 ./scripts/test-with-redis.sh clean verify

@@ -1,14 +1,21 @@
 package com.qingteng.cacheenhance.jetcache.consistency.transaction;
 
+import com.alicp.jetcache.Cache;
 import com.alicp.jetcache.CacheGetResult;
 import com.alicp.jetcache.CacheManager;
 import com.alicp.jetcache.CacheResultCode;
+import com.alicp.jetcache.ProxyCache;
 import com.alicp.jetcache.anno.CacheInvalidate;
 import com.alicp.jetcache.anno.CacheUpdate;
 import com.alicp.jetcache.anno.Cached;
 import com.alicp.jetcache.anno.config.EnableMethodCache;
+import com.alicp.jetcache.autoconfigure.AutoConfigureBeans;
+import com.qingteng.cacheenhance.jetcache.consistency.core.ConsistentRedisCache;
+import io.lettuce.core.api.sync.RedisCommands;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -29,9 +36,12 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -102,6 +112,8 @@ class TransactionReviewTest {
     @Autowired
     private CacheManager cacheManager;
     @Autowired
+    private AutoConfigureBeans jetCache;
+    @Autowired
     private DataSourceTransactionManager tx;
     @Autowired
     private ApplicationEventPublisher events;
@@ -117,6 +129,7 @@ class TransactionReviewTest {
     static class EvictUser {
         final String id;
         CacheResultCode outcome;
+        CacheResultCode rollbackOutcome;
 
         EvictUser(String id) {
             this.id = id;
@@ -172,6 +185,11 @@ class TransactionReviewTest {
             request.outcome = cacheManager.getCache(USER_CACHE).REMOVE(request.id).getResultCode();
         }
 
+        @TransactionalEventListener(phase = TransactionPhase.AFTER_ROLLBACK)
+        public void tryEvictRolledBackUser(EvictUser request) {
+            request.rollbackOutcome = cacheManager.getCache(USER_CACHE).REMOVE(request.id).getResultCode();
+        }
+
         private void change(String id) {
             assertTrue(TransactionSynchronizationManager.isActualTransactionActive());
             assertEquals(1, db.update("update items set label='B' where id=?", id));
@@ -189,6 +207,19 @@ class TransactionReviewTest {
         @Transactional
         public String changeAndReturn(String id) {
             change(id);
+            return select(db, id);
+        }
+
+        @CacheUpdate(name = USER_CACHE, key = "#id", value = "#result")
+        @Transactional
+        public String changeWithCommitHook(String id, Runnable hook) {
+            change(id);
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void beforeCommit(boolean readOnly) {
+                    hook.run();
+                }
+            });
             return select(db, id);
         }
 
@@ -369,19 +400,44 @@ class TransactionReviewTest {
         return id;
     }
 
+    private static <T> T outsideTransaction(Supplier<T> read) {
+        try {
+            return CompletableFuture.supplyAsync(read).get(10, TimeUnit.SECONDS);
+        } catch (Exception ex) {
+            throw new AssertionError("Could not inspect state outside the transaction", ex);
+        }
+    }
+
     // Observe the shared cache from outside the transaction, without invoking a loader.
     private String sharedUser(String id) {
-        try {
-            CacheGetResult<?> result = CompletableFuture.supplyAsync(() ->
-                    cacheManager.getCache(USER_CACHE).GET(id)).get(10, TimeUnit.SECONDS);
-            if (result.getResultCode() == CacheResultCode.NOT_EXISTS) {
-                return null;
-            }
-            assertEquals(CacheResultCode.SUCCESS, result.getResultCode(), "Redis GET failed");
-            return (String) result.getValue();
-        } catch (Exception ex) {
-            throw new AssertionError("Could not inspect Redis", ex);
+        CacheGetResult<?> result = outsideTransaction(() -> cacheManager.getCache(USER_CACHE).GET(id));
+        if (result.getResultCode() == CacheResultCode.NOT_EXISTS) {
+            return null;
         }
+        assertEquals(CacheResultCode.SUCCESS, result.getResultCode(), "Redis GET failed");
+        return (String) result.getValue();
+    }
+
+    @SuppressWarnings("unchecked")
+    private ConsistentRedisCache<String, String> userCache() {
+        Cache<?, ?> cache = cacheManager.getCache(USER_CACHE);
+        while (cache instanceof ProxyCache) {
+            cache = ((ProxyCache<?, ?>) cache).getTargetCache();
+        }
+        return (ConsistentRedisCache<String, String>) cache;
+    }
+
+    @SuppressWarnings("unchecked")
+    private RedisCommands<byte[], byte[]> redis() {
+        return (RedisCommands<byte[], byte[]>) jetCache.getCustomContainer().get("remote.default.commands");
+    }
+
+    private long owners(String id) {
+        return redis().zcard(userCache().writeMarkerKey(id));
+    }
+
+    private long version(String id) {
+        return Long.parseLong(new String(redis().get(userCache().versionKey(id)), StandardCharsets.US_ASCII));
     }
 
     private void assertCommittedAndReloadable(String id) {
@@ -399,6 +455,35 @@ class TransactionReviewTest {
         assertEquals("B", select(db, id));
         assertEquals("B", sharedUser(id), "A clean commit should publish its value");
         assertEquals("B", query.read(id));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void publicationWaitsForPhysicalCommit(boolean failBeforeCommit) {
+        String id = primeUser();
+        long initialVersion = version(id);
+        AtomicBoolean observed = new AtomicBoolean();
+        RuntimeException failure = new IllegalStateException("beforeCommit failed");
+        Runnable check = () -> {
+            assertTrue(observed.compareAndSet(false, true));
+            assertEquals("B", select(db, id));
+            assertEquals("A", outsideTransaction(() -> select(db, id)), "A second H2 connection saw a dirty row");
+            assertEquals("A", sharedUser(id), "Cache changed before commit");
+            assertEquals(initialVersion + 1, version(id));
+            assertEquals(1L, owners(id));
+            if (failBeforeCommit) {
+                throw failure;
+            }
+        };
+        if (failBeforeCommit) {
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> writer.changeWithCommitHook(id, check)));
+        } else {
+            assertEquals("B", writer.changeWithCommitHook(id, check));
+        }
+        assertTrue(observed.get(), "Spring never called beforeCommit");
+        assertEquals(failBeforeCommit ? "A" : "B", select(db, id));
+        assertEquals(failBeforeCommit ? "A" : "B", sharedUser(id));
+        assertEquals(0L, owners(id));
     }
 
     @Test
@@ -542,7 +627,7 @@ class TransactionReviewTest {
     }
 
     @Test
-    void afterCommitListenerIsSkippedOnRollback() {
+    void afterRollbackListenerCannotEvictAsIfCommitted() {
         String id = primeUser();
         EvictUser request = new EvictUser(id);
         new TransactionTemplate(tx).executeWithoutResult(status -> {
@@ -551,6 +636,7 @@ class TransactionReviewTest {
             status.setRollbackOnly();
         });
         assertNull(request.outcome);
+        assertEquals(CacheResultCode.FAIL, request.rollbackOutcome, "Only a confirmed commit permits eviction");
         assertEquals("A", select(db, id));
         assertEquals("A", sharedUser(id));
     }
@@ -645,12 +731,13 @@ class TransactionReviewTest {
         String id = primeUser();
         new TransactionTemplate(tx).executeWithoutResult(status -> {
             assertEquals("B", writer.changeAndReturn(id));
-            String visible = sharedUser(id);
-            assertTrue(visible == null || "A".equals(visible), "Exposed an uncommitted update");
+            assertEquals("A", sharedUser(id), "Changed the cache before outer rollback");
+            assertEquals(1L, owners(id));
             status.setRollbackOnly();
         });
         assertEquals("A", select(db, id));
-        assertEquals("A", query.read(id), "After outer rollback, H2=A but next cached call differs");
+        assertEquals("A", sharedUser(id), "Ordinary rollback must preserve the original cache entry");
+        assertEquals(0L, owners(id), "Rolled-back owner is still active");
     }
 
     @Test
@@ -658,9 +745,10 @@ class TransactionReviewTest {
         String id = primeUser();
         new TransactionTemplate(tx).executeWithoutResult(status -> {
             assertEquals("B", writer.changeAndReturn(id));
-            String visible = sharedUser(id);
-            assertTrue(visible == null || "A".equals(visible), "Exposed an uncommitted update");
+            assertEquals("A", sharedUser(id), "Changed the cache before outer commit");
+            assertEquals(1L, owners(id));
         });
+        assertEquals(0L, owners(id));
         assertCommittedAndReloadable(id);
     }
 
@@ -785,7 +873,9 @@ class TransactionReviewTest {
         assertEquals("B", select(db, id));
         String cached = sharedUser(id);
         assertTrue(cached == null || "B".equals(cached), "Outer rollback restored stale data");
+        assertEquals(0L, owners(id));
         assertEquals("B", query.read(id));
+        assertEquals("B", sharedUser(id), "An independent commit must remain cacheable after outer rollback");
     }
 
     @Test

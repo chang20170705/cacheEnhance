@@ -6,6 +6,7 @@ Each transaction succeeds. No expiry, eviction, crash, replay, or Lua failure.
 The negative controls remove only read-side checks from this model.
 """
 from collections import Counter
+import argparse
 import csv
 import sys
 
@@ -46,17 +47,42 @@ def execute(trace, test_version=True, test_marker=True, detail=False):
             else:
                 cached = None
                 version += 1
-    assert not writers
+    if writers:
+        raise ValueError(f"unclosed writes in model for {trace}: {writers}")
     if detail:
         return (db, cached or "-", "0")
     return "absent" if cached is None else "fresh" if cached == db else "stale"
 
 
+def compare(path, expected):
+    # Never depend on assert here. Python -O must reject incomplete evidence too.
+    with open(path, encoding="utf-8", newline="") as f:
+        data = csv.DictReader(f)
+        if data.fieldnames != ["trace", "db", "cache", "owners"]:
+            raise ValueError(f"{path}: missing or invalid schedule header")
+        seen = set()
+        for row in data:
+            trace = row["trace"]
+            if trace not in expected or trace in seen or None in row:
+                raise ValueError(f"{path}:{data.line_num}: unexpected or duplicate record {trace!r}")
+            seen.add(trace)
+            observed = (row["db"], row["cache"], row["owners"])
+            if observed != expected[trace]:
+                raise ValueError(f"{trace}: Redis {observed} does not match model {expected[trace]}")
+    if len(seen) != len(expected):
+        raise ValueError(f"expected {len(expected)} unique schedules, found {len(seen)}")
+    print("Model and Redis histories agree:", len(seen))
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("csv", nargs="?", help="ScheduleAuditTest CSV to compare with the model")
+    args = parser.parse_args()
     expected = {}
     for programs, total in [(("rst", "bBu"), 20), (("rst", "bBu", "cCv"), 1680)]:
         traces = list(histories(programs))
-        assert len(traces) == len(set(traces)) == total
+        if len(traces) != total or len(set(traces)) != total:
+            raise ValueError(f"expected {total} unique model histories")
         expected.update((trace, execute(trace, detail=True)) for trace in traces)
         for version, marker in [(True, True), (True, False), (False, True), (False, False)]:
             outcomes = {t: execute(t, version, marker) for t in traces}
@@ -65,19 +91,18 @@ def main():
             print("N={} version={} marker={} fresh={} absent={} stale={} example={}".format(
                   total, version, marker, n["fresh"], n["absent"], n["stale"], witness))
             if version and marker:
-                assert n == ({"fresh": 20} if total == 20 else {"fresh": 186, "absent": 1494})
-            elif total == 20:
-                assert n["stale"] > 0
+                baseline = {"fresh": 20} if total == 20 else {"fresh": 186, "absent": 1494}
+                if n != baseline:
+                    raise ValueError(f"unexpected model outcomes: {n}")
+            elif (total == 20 or not version) and not n["stale"]:
+                raise ValueError("negative control failed to produce a stale fill")
 
-    if len(sys.argv) == 2:
-        with open(sys.argv[1], encoding="utf-8", newline="") as f:
-            records = list(csv.DictReader(f))
-        actual = {r["trace"]: (r["db"], r["cache"], r["owners"]) for r in records}
-        assert len(records) == len(actual) == len(expected)
-        for trace, result in expected.items():
-            assert actual[trace] == result, (trace, actual[trace], result)
-        print("Model and Redis histories agree:", len(expected))
+    if args.csv is not None:
+        compare(args.csv, expected)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, csv.Error) as error:
+        sys.exit(f"Verification failed: {error}")

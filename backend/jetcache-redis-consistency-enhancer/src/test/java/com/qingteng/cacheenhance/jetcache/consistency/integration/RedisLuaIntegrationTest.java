@@ -6,7 +6,10 @@ import com.qingteng.cacheenhance.jetcache.consistency.redis.CasPutOutcome;
 import com.qingteng.cacheenhance.jetcache.consistency.redis.LettuceConsistencyRedisExecutor;
 import com.qingteng.cacheenhance.jetcache.consistency.redis.ReadSnapshot;
 import com.qingteng.cacheenhance.jetcache.consistency.redis.WriteSnapshot;
+import com.qingteng.cacheenhance.jetcache.redis.RedisScriptOutput;
+import com.qingteng.cacheenhance.jetcache.redis.lettuce.LettuceJetCacheEnhancerRedisService;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -17,7 +20,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -53,6 +58,98 @@ class RedisLuaIntegrationTest {
         }
         if (client != null) {
             client.shutdown();
+        }
+    }
+
+    @Test
+    void invalidateRepairsAnActualLuaErrorBetweenDeleteAndIncrement() {
+        byte[] cache = key("partial:value");
+        byte[] version = key("partial:version");
+        byte[] marker = key("partial:marker");
+        commands.set(cache, bytes("A"));
+        long snapshot = executor.incrVersion(version, 60_000);
+        AtomicInteger calls = new AtomicInteger();
+        LettuceConsistencyRedisExecutor faulty = new LettuceConsistencyRedisExecutor(
+                new LettuceJetCacheEnhancerRedisService(commands) {
+                    @Override
+                    public Object eval(byte[] script, RedisScriptOutput output, byte[][] keys, byte[]... args) {
+                        if (calls.incrementAndGet() == 1) {
+                            String delete = "redis.call('del', KEYS[1]);";
+                            String broken = new String(script, StandardCharsets.UTF_8)
+                                    .replace(delete, delete + "error('injected after DEL');");
+                            RedisCommandExecutionException error = assertThrows(RedisCommandExecutionException.class,
+                                    () -> super.eval(bytes(broken), output, keys, args));
+                            assertTrue(error.getMessage().contains("injected after DEL"));
+                            assertNull(commands.get(cache), "Redis retained the effect of DEL");
+                            assertArrayEquals(bytes("1"), commands.get(version));
+                            throw error;
+                        }
+                        return super.eval(script, output, keys, args);
+                    }
+                });
+
+        assertTrue(faulty.invalidate(cache, version, marker, 60_000, now(), 60_000, 90_000));
+        assertEquals(2, calls.get());
+        assertArrayEquals(bytes("2"), commands.get(version), "Invalidation must fence the older fill");
+        assertEquals(CasPutOutcome.VERSION_CONFLICT, executor.casPut(cache, version, marker, snapshot, null,
+                bytes("A"), 60_000, 90_000, now(), 60_000, 90_000, CasPutMode.READ_LOAD));
+        assertNull(commands.get(cache));
+    }
+
+    @Test
+    void retriedInvalidationFencesAnInterveningWriteAndKeepsItsOwner() {
+        byte[] cache = key("between:value");
+        byte[] version = key("between:version");
+        byte[] marker = key("between:marker");
+        executor.beginWrite(version, marker, "original", now(), 60_000, 90_000, 60_000);
+        AtomicInteger calls = new AtomicInteger();
+        LettuceConsistencyRedisExecutor faulty = new LettuceConsistencyRedisExecutor(
+                new LettuceJetCacheEnhancerRedisService(commands) {
+                    @Override
+                    public Object eval(byte[] script, RedisScriptOutput output, byte[][] keys, byte[]... args) {
+                        Object reply = super.eval(script, output, keys, args);
+                        if (calls.incrementAndGet() == 1) {
+                            assertEquals(0L, commands.zcard(marker));
+                            WriteSnapshot peer = executor.beginWrite(version, marker, "peer", now(),
+                                    60_000, 90_000, 60_000);
+                            assertEquals(3L, peer.getVersion());
+                            throw new IllegalStateException("lost invalidation reply");
+                        }
+                        return reply;
+                    }
+                });
+        assertTrue(faulty.invalidateAndEndWrite(cache, version, marker, "original",
+                60_000, now(), 60_000, 90_000));
+        assertEquals(2, calls.get());
+        assertEquals(1L, commands.zcard(marker));
+        assertNotNull(commands.zscore(marker, bytes("peer")));
+        assertArrayEquals(bytes("4"), commands.get(version));
+        assertEquals(CasPutOutcome.VERSION_CONFLICT, executor.casPut(cache, version, marker, 3L, "peer",
+                bytes("B"), 60_000, 90_000, now(), 60_000, 90_000, CasPutMode.WRITE_UPDATE));
+        assertNull(commands.get(cache));
+        assertEquals(0L, commands.zcard(marker));
+    }
+
+    @Test
+    void interruptedCleanupDoesNotRetryOrConsumeTheInterrupt() {
+        AtomicInteger attempts = new AtomicInteger();
+        RuntimeException original = new IllegalStateException("cancelled");
+        LettuceConsistencyRedisExecutor faulty = new LettuceConsistencyRedisExecutor(
+                new LettuceJetCacheEnhancerRedisService(commands) {
+                    @Override
+                    public Object eval(byte[] script, RedisScriptOutput output, byte[][] keys, byte[]... args) {
+                        attempts.incrementAndGet();
+                        Thread.currentThread().interrupt();
+                        throw original;
+                    }
+                });
+        try {
+            assertEquals(original, assertThrows(IllegalStateException.class,
+                    () -> faulty.endWrite(key("cancelled"), "owner", now(), 60_000, 90_000)));
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(1, attempts.get());
+        } finally {
+            Thread.interrupted();
         }
     }
 
@@ -293,10 +390,19 @@ class RedisLuaIntegrationTest {
     void writeMarkerUsesRedisTimeInsteadOfCallerNowMillis() {
         byte[] versionKey = key("marker-boundary:version");
         byte[] markerKey = key("marker-boundary:marker");
+        long before = serverMillis();
         executor.beginWrite(versionKey, markerKey, "boundary-owner", 1L, 1_000, 2_000, 60_000);
 
         Double score = commands.zscore(markerKey, bytes("boundary-owner"));
-        assertTrue(score != null && score > 1_000_000_000_000D, "score should be Redis epoch millis, actual=" + score);
+        long after = serverMillis();
+        assertNotNull(score);
+        assertTrue(score >= before && score <= after, "expected Redis time in [" + before + ", " + after + "], got " + score);
+    }
+
+    private long serverMillis() {
+        List<byte[]> time = commands.time();
+        return Long.parseLong(new String(time.get(0), StandardCharsets.US_ASCII)) * 1000
+                + Long.parseLong(new String(time.get(1), StandardCharsets.US_ASCII)) / 1000;
     }
 
     @Test

@@ -1,5 +1,7 @@
 package com.qingteng.cacheenhance.jetcache.autorefresh.integration;
 
+import com.alicp.jetcache.CacheGetResult;
+import com.alicp.jetcache.CacheResultCode;
 import com.alicp.jetcache.anno.Cached;
 import com.alicp.jetcache.anno.config.EnableMethodCache;
 import com.qingteng.cacheenhance.jetcache.autorefresh.CachedAutoRefresh;
@@ -63,6 +65,7 @@ class RedisCachedAutoRefreshIntegrationTest {
 
         assertFalse(definitions.isEmpty());
         assertEquals(1, definitions.get(0).getEntries().size());
+        assertEquals(VALID_ID, definitions.get(0).getEntries().get(0).getCacheKey());
     }
 
     @Test
@@ -78,11 +81,22 @@ class RedisCachedAutoRefreshIntegrationTest {
         assertEquals("old", userService.getUser(VALID_ID));
         assertEquals(1, userService.loadCount(VALID_ID));
 
+        assertStored("old");
         userService.reset(VALID_ID, "new");
         autoRefreshManager.refreshNow();
 
+        // A call to getUser here could silently repair a REMOVE-only refresh.
+        assertEquals(2, userService.loadCount(VALID_ID), "refreshNow must invoke the loader");
+        assertStored("new");
+        assertEquals(0, userService.loadCount(FILTERED_ID));
         assertEquals("new", userService.getUser(VALID_ID));
         assertEquals(2, userService.loadCount(VALID_ID));
+    }
+
+    private void assertStored(String expected) {
+        CacheGetResult<?> result = autoRefreshManager.getDefinitions().get(0).getCache().GET(VALID_ID);
+        assertEquals(CacheResultCode.SUCCESS, result.getResultCode());
+        assertEquals(expected, result.getValue());
     }
 
     @SpringBootApplication

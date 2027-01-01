@@ -18,7 +18,8 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 class MarkerTimeoutReviewTest {
     private static final long TIMEOUT = 60_000L;
@@ -56,14 +57,14 @@ class MarkerTimeoutReviewTest {
                 // The writer commits, finishes its Redis action, then the delayed loader returns.
                 CasPutOutcome update = redis.casPut(cache, version, marker, writer.getVersion(), owner,
                         bytes("new"), CACHE_TTL, VERSION_TTL, now(), TIMEOUT, MARKER_TTL, CasPutMode.WRITE_UPDATE);
-                String afterUpdate = value(commands.get(cache));
+                assertEquals(CasPutOutcome.VERSION_CONFLICT, update);
+                assertNull(commands.get(cache));
+                assertEquals(String.valueOf(reader.getVersion() + 1), value(commands.get(version)));
+                assertEquals(0L, commands.zcard(marker));
                 CasPutOutcome read = redis.casPut(cache, version, marker, reader.getVersion(), null,
                         bytes(loadedBeforeCommit), CACHE_TTL, VERSION_TTL, now(), TIMEOUT, MARKER_TTL, CasPutMode.READ_LOAD);
-                String actual = value(commands.get(cache));
-                assertTrue(actual == null || "new".equals(actual),
-                        "Expected new or absent. writer v=" + writer.getVersion() + ", reader v="
-                                + reader.getVersion() + ", update=" + update + ", after update=" + afterUpdate
-                                + ", delayed read=" + read + ", final Redis value=" + actual);
+                assertEquals(CasPutOutcome.VERSION_CONFLICT, read);
+                assertNull(commands.get(cache), "A late fill must leave the expired writer's key absent");
             } finally {
                 commands.del(cache, version, marker);
             }

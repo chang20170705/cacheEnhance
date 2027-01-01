@@ -37,6 +37,7 @@ import org.springframework.transaction.support.AbstractPlatformTransactionManage
 import org.springframework.transaction.support.DefaultTransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -173,13 +174,14 @@ class RedisConsistencySpringBootUsageTest {
     }
 
     @Test
-    @DisplayName("场景：真实 Spring 事务 + @CacheUpdate 方法执行前登记 writeMarker/version；方式：JetCache order 小于事务 order，阻塞更新方法并用真实 Redis 校验 marker/version 已存在，旧 @Cached loader 延后返回也不能覆盖新缓存")
+    @DisplayName("Spring 事务回调与内存业务数据配合真实 Redis，验证写标记、版本推进和旧读回填保护")
     void transactionalCacheUpdateMarksWriteBeforeBusinessMethodAndAfterCommitUpdatesCache() throws Exception {
         String id = key("tx-marker");
         userService.reset(id, "old");
         assertEquals("old", userService.getTxUser(id));
         ConsistentRedisCache<String, String> cache = txUserCache();
         cache.remove(id);
+        long initialVersion = Long.parseLong(new String(redisGet(cache.versionKey(id)), StandardCharsets.US_ASCII));
         userService.prepareBlockedTxUpdate();
 
         AtomicReference<String> updateResult = new AtomicReference<>();
@@ -188,7 +190,8 @@ class RedisConsistencySpringBootUsageTest {
         assertTrue(userService.awaitTxUpdateEntered());
 
         assertRedisZcardAtLeast(cache.writeMarkerKey(id), 1L);
-        assertNotNull(redisGet(cache.versionKey(id)));
+        assertEquals(initialVersion + 1,
+                Long.parseLong(new String(redisGet(cache.versionKey(id)), StandardCharsets.US_ASCII)));
 
         userService.prepareBlockedCachedRead();
         AtomicReference<String> cachedRead = new AtomicReference<>();
@@ -201,11 +204,13 @@ class RedisConsistencySpringBootUsageTest {
         assertEquals("new", updateResult.get());
         assertTrue(userService.wasTxActiveInUpdateMethod());
         assertRedisZcardEquals(cache.writeMarkerKey(id), 0L);
+        assertEquals("new", cache.GET(id).getValue(), "The update must publish without a loader");
 
         userService.releaseCachedRead();
         cachedThread.join(3_000);
 
         assertEquals("old", cachedRead.get());
+        assertEquals("new", cache.GET(id).getValue(), "The old read must not overwrite the update");
         assertEquals("new", userService.getTxUser(id));
     }
 
@@ -545,6 +550,7 @@ class RedisConsistencySpringBootUsageTest {
         }
     }
 
+    // Exercises Spring synchronization callbacks only. TransactionReviewTest verifies real JDBC commits.
     static class RecordingTransactionManager extends AbstractPlatformTransactionManager {
 
         @Override

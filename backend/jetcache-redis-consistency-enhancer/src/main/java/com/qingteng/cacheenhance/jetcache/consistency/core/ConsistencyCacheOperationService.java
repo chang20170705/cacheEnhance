@@ -506,8 +506,15 @@ public class ConsistencyCacheOperationService<K, V> {
                     logger.error("Could not invalidate after Redis update failure", cleanupFailure);
                 }
             } else if (plan.directWrite) {
-                redisExecutor.endWrite(writeMarkerKey, plan.ownerId, nowMillis(), writeMarkerTimeoutMillis(),
-                        writeMarkerKeyTtlMillis());
+                try {
+                    redisExecutor.endWrite(writeMarkerKey, plan.ownerId, nowMillis(), writeMarkerTimeoutMillis(),
+                            writeMarkerKeyTtlMillis());
+                } catch (RuntimeException cleanupFailure) {
+                    if (cleanupFailure != e) {
+                        e.addSuppressed(cleanupFailure);
+                    }
+                    logger.error("Could not release the owner after a failed direct PUT", cleanupFailure);
+                }
             }
             return new CacheResult(e);
         }

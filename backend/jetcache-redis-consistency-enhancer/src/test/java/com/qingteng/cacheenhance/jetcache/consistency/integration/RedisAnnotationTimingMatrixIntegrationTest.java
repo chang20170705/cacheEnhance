@@ -4,6 +4,7 @@ package com.qingteng.cacheenhance.jetcache.consistency.integration;
 import com.alicp.jetcache.Cache;
 import com.alicp.jetcache.CacheGetResult;
 import com.alicp.jetcache.CacheManager;
+import com.alicp.jetcache.CacheResultCode;
 import com.alicp.jetcache.ProxyCache;
 import com.alicp.jetcache.anno.CacheInvalidate;
 import com.alicp.jetcache.anno.CacheRefresh;
@@ -45,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -52,6 +54,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -179,12 +182,12 @@ class RedisAnnotationTimingMatrixIntegrationTest {
         executors.add(installBlockingExecutor(cache));
         String id = RUN_ID + ":" + testCase.name.hashCode();
         timingService.reset(id, "old");
-        cache.remove(id);
+        assertTrue(cache.REMOVE(id).isSuccess());
         TimingController controller = new TimingController(testCase.steps);
         timingService.prepare(testCase, id);
         if (testCase.usesActor("R")) {
             timingService.getRefreshTiming(id, "R");
-            cache.remove(id);
+            assertTrue(cache.REMOVE(id).isSuccess());
             installRefreshAnnotationExecutors(testCase, id, executors);
         }
         executors.forEach(executor -> executor.setController(controller));
@@ -194,6 +197,13 @@ class RedisAnnotationTimingMatrixIntegrationTest {
         try {
             for (String actor : testCase.actors()) {
                 futures.put(actor, submit(pool, actor, () -> invokeActor(testCase, actor, id)));
+            }
+            // C1/D1 designate the snapshot after a miss. Let every reader
+            // reach the snapshot before any actor can populate the cache.
+            for (String actor : Arrays.asList("C", "D")) {
+                if (futures.containsKey(actor)) {
+                    controller.awaitArrival(actor + "1");
+                }
             }
             for (String step : testCase.steps) {
                 releaseStep(id, step, controller, futures);
@@ -206,8 +216,14 @@ class RedisAnnotationTimingMatrixIntegrationTest {
             pool.shutdownNow();
         }
 
+        assertEquals(testCase.expectedFinalValue(), timingService.databaseValue(id), testCase.name);
         testCase.assertCache(cache, id);
-        assertEquals(testCase.expectedFinalValue(), timingService.getTiming(id, "final"));
+        assertFalse(cache.unwrap(ConsistencyRedisExecutor.class).hasActiveWrite(cache.writeMarkerKey(id),
+                System.currentTimeMillis(), cache.config().getWriteMarkerTimeout().toMillis(),
+                cache.config().getWriteMarkerKeyTtl().toMillis()), testCase.name);
+        String result = testCase.usesRefreshCache() ? timingService.getRefreshReadTiming(id, "final")
+                : timingService.getTiming(id, "final");
+        assertEquals(testCase.expectedFinalValue(), result, testCase.name);
     }
 
     private Future<String> submit(ExecutorService pool, String actor, Callable<String> callable) {
@@ -384,43 +400,33 @@ class RedisAnnotationTimingMatrixIntegrationTest {
         }
     }
 
-    private void releaseStep(String id, String step, TimingController controller, Map<String, Future<String>> futures) {
+    private void releaseStep(String id, String step, TimingController controller,
+                             Map<String, Future<String>> futures) throws Exception {
         releaseOriginBeforeStep(id, step);
-        if (isReadLoadPutStep(step) && readLoadActorFinishedWithoutPut(step, controller, futures)) {
+        String actor = TimingCase.actor(step);
+        boolean read = "C".equals(actor) || "D".equals(actor);
+        if (!read) {
+            controller.release(step);
             return;
         }
-        controller.release(step);
-    }
-
-    private boolean readLoadActorFinishedWithoutPut(String step,
-                                                    TimingController controller,
-                                                    Map<String, Future<String>> futures) {
-        if (controller.hasArrived(step)) {
-            return false;
+        ReadOrigin origin = timingService.readOrigin(id, actor);
+        Future<String> reader = futures.get(actor);
+        if (step.endsWith("1")) {
+            controller.release(step);
+            // Capture the DB value now but hold the loader until C2/D2,
+            // including a read whose busy snapshot should veto the Redis CAS.
+            assertEquals(timingService.databaseValue(id), origin.captured.get(5, TimeUnit.SECONDS), step);
+            assertFalse(reader.isDone(), "reader returned before " + actor + "2");
+            return;
         }
-        Future<String> future = futures.get(TimingCase.actor(step));
-        for (int i = 0; i < 50; i++) {
-            if (controller.hasArrived(step)) {
-                return false;
-            }
-            if (future != null && future.isDone()) {
-                return true;
-            }
-            sleepQuietly(10);
+        assertFalse(reader.isDone(), "reader returned before " + step);
+        origin.mayReturn.countDown();
+        if (!controller.writerActiveAt(actor + "1")) {
+            controller.release(step);
         }
-        return false;
-    }
-
-    private boolean isReadLoadPutStep(String step) {
-        return "C2".equals(step) || "D2".equals(step);
-    }
-
-    private static void sleepQuietly(long millis) {
-        try {
-            Thread.sleep(millis);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new AssertionError(e);
+        assertEquals(origin.captured.get(), reader.get(5, TimeUnit.SECONDS), step);
+        if (controller.writerActiveAt(actor + "1")) {
+            assertFalse(controller.hasArrived(step), "unexpected read CAS at " + step);
         }
     }
 
@@ -470,9 +476,15 @@ class RedisAnnotationTimingMatrixIntegrationTest {
         }
     }
 
+    private static final class ReadOrigin {
+        private final CompletableFuture<String> captured = new CompletableFuture<>();
+        private final CountDownLatch mayReturn = new CountDownLatch(1);
+    }
+
     static class TimingService {
 
         private final Map<String, String> db = new ConcurrentHashMap<>();
+        private final Map<String, ReadOrigin> reads = new ConcurrentHashMap<>();
         private final Map<String, AtomicInteger> loads = new ConcurrentHashMap<>();
         private final Map<String, CountDownLatch> updateMayWrite = new ConcurrentHashMap<>();
         private final Map<String, CountDownLatch> invalidateMayWrite = new ConcurrentHashMap<>();
@@ -483,7 +495,30 @@ class RedisAnnotationTimingMatrixIntegrationTest {
             loads.computeIfAbsent(id, ignored -> new AtomicInteger()).set(0);
         }
 
+        String databaseValue(String id) {
+            return db.get(id);
+        }
+
+        ReadOrigin readOrigin(String id, String actor) {
+            return reads.get(latchKey(id, actor));
+        }
+
+        private String captureRead(String id, String actor) {
+            String value = db.get(id);
+            ReadOrigin origin = readOrigin(id, actor);
+            if (origin != null) {
+                assertTrue(origin.captured.complete(value), "repeated read " + actor);
+                await(origin.mayReturn);
+            }
+            return value;
+        }
+
         void prepare(TimingCase testCase, String id) {
+            for (String actor : Arrays.asList("C", "D")) {
+                if (testCase.usesActor(actor)) {
+                    reads.put(latchKey(id, actor), new ReadOrigin());
+                }
+            }
             clear(id, updateMayWrite);
             clear(id, invalidateMayWrite);
             clear(id, refreshMayReturn);
@@ -507,13 +542,13 @@ class RedisAnnotationTimingMatrixIntegrationTest {
         @Cached(name = "timing:", key = "#id", expire = 60)
         public String getTiming(String id, String actor) {
             loads.computeIfAbsent(id, ignored -> new AtomicInteger()).incrementAndGet();
-            return db.get(id);
+            return captureRead(id, actor);
         }
 
         @Cached(name = "refresh-timing:", key = "#id", expire = 60)
         public String getRefreshReadTiming(String id, String actor) {
             loads.computeIfAbsent(id, ignored -> new AtomicInteger()).incrementAndGet();
-            return db.get(id);
+            return captureRead(id, actor);
         }
 
         @Cached(name = "refresh-timing:", key = "#id", expire = 60)
@@ -637,7 +672,7 @@ class RedisAnnotationTimingMatrixIntegrationTest {
                     assertTrue(result.isSuccess(), testCase.name);
                     assertEquals("invalidated", result.getValue(), testCase.name);
                 } else {
-                    assertFalse(cache.GET(id).isSuccess(), testCase.name);
+                    assertAbsent(cache, id, testCase.name);
                 }
             }
         },
@@ -649,17 +684,11 @@ class RedisAnnotationTimingMatrixIntegrationTest {
 
             @Override
             void assertCache(TimingCase testCase, ConsistentRedisCache<String, String> cache, String id) {
-                CacheGetResult<String> result = cache.GET(id);
-                if (testCase.steps.equals(steps("U1", "V1", "U2", "V2"))
-                        || testCase.steps.equals(steps("U1", "V1", "V2", "U2"))
-                        || testCase.steps.equals(steps("U1", "U2", "V1", "V2"))) {
-                    if (result.isSuccess()) {
-                        assertEquals("newer", result.getValue(), testCase.name);
-                    }
-                    return;
+                if (testCase.steps.indexOf("U2") < testCase.steps.indexOf("V1")) {
+                    assertValue(cache, id, "newer", testCase.name);
+                } else {
+                    assertAbsent(cache, id, testCase.name);
                 }
-                assertTrue(result.isSuccess(), testCase.name);
-                assertEquals("newer", result.getValue(), testCase.name);
             }
         },
         UPDATE_INVALIDATE {
@@ -676,7 +705,7 @@ class RedisAnnotationTimingMatrixIntegrationTest {
                     assertTrue(result.isSuccess(), testCase.name);
                     assertEquals("updated", result.getValue(), testCase.name);
                 } else {
-                    assertFalse(result.isSuccess(), testCase.name);
+                    assertEquals(CacheResultCode.NOT_EXISTS, result.getResultCode(), testCase.name);
                 }
             }
         },
@@ -688,7 +717,7 @@ class RedisAnnotationTimingMatrixIntegrationTest {
 
             @Override
             void assertCache(TimingCase testCase, ConsistentRedisCache<String, String> cache, String id) {
-                assertFalse(cache.GET(id).isSuccess(), testCase.name);
+                assertAbsent(cache, id, testCase.name);
             }
         },
         REFRESH_UPDATE {
@@ -699,7 +728,12 @@ class RedisAnnotationTimingMatrixIntegrationTest {
 
             @Override
             void assertCache(TimingCase testCase, ConsistentRedisCache<String, String> cache, String id) {
-                assertAbsentOrValue(cache, id, "updated", testCase.name);
+                if (testCase.steps.indexOf("R2") < testCase.steps.indexOf("U1")
+                        || testCase.steps.indexOf("U2") < testCase.steps.indexOf("R1")) {
+                    assertValue(cache, id, "updated", testCase.name);
+                } else {
+                    assertAbsent(cache, id, testCase.name);
+                }
             }
         },
         REFRESH_INVALIDATE {
@@ -710,7 +744,11 @@ class RedisAnnotationTimingMatrixIntegrationTest {
 
             @Override
             void assertCache(TimingCase testCase, ConsistentRedisCache<String, String> cache, String id) {
-                assertAbsentOrValue(cache, id, "invalidated", testCase.name);
+                if (testCase.steps.indexOf("I2") < testCase.steps.indexOf("R1")) {
+                    assertValue(cache, id, "invalidated", testCase.name);
+                } else {
+                    assertAbsent(cache, id, testCase.name);
+                }
             }
         },
         REFRESH_CACHED {
@@ -721,7 +759,7 @@ class RedisAnnotationTimingMatrixIntegrationTest {
 
             @Override
             void assertCache(TimingCase testCase, ConsistentRedisCache<String, String> cache, String id) {
-                assertAbsentOrValue(cache, id, "old", testCase.name);
+                assertValue(cache, id, "old", testCase.name);
             }
         };
 
@@ -729,14 +767,15 @@ class RedisAnnotationTimingMatrixIntegrationTest {
 
         abstract void assertCache(TimingCase testCase, ConsistentRedisCache<String, String> cache, String id);
 
-        private static void assertAbsentOrValue(ConsistentRedisCache<String, String> cache,
-                                                String id,
-                                                String expectedValue,
-                                                String message) {
+        private static void assertAbsent(ConsistentRedisCache<String, String> cache, String id, String message) {
+            assertEquals(CacheResultCode.NOT_EXISTS, cache.GET(id).getResultCode(), message);
+        }
+
+        private static void assertValue(ConsistentRedisCache<String, String> cache, String id,
+                                        String expected, String message) {
             CacheGetResult<String> result = cache.GET(id);
-            if (result.isSuccess()) {
-                assertEquals(expectedValue, result.getValue(), message);
-            }
+            assertEquals(CacheResultCode.SUCCESS, result.getResultCode(), message);
+            assertEquals(expected, result.getValue(), message);
         }
     }
 
@@ -814,39 +853,73 @@ class RedisAnnotationTimingMatrixIntegrationTest {
 
     private static final class TimingController {
         private final Map<String, Gate> gates = new HashMap<>();
+        private final List<String> steps;
 
         private TimingController(List<String> steps) {
+            this.steps = steps;
             for (String step : steps) {
                 gates.put(step, new Gate());
             }
         }
 
-        private void arrive(String step) {
-            Gate gate = gates.get(step);
-            if (gate == null) {
-                return;
-            }
-            gate.arrived.countDown();
-            try {
-                if (!gate.proceed.await(5, TimeUnit.SECONDS)) {
-                    throw new AssertionError("timeout waiting release for " + step);
+        private boolean writerActiveAt(String step) {
+            int index = steps.indexOf(step);
+            for (String writer : Arrays.asList("U", "V", "R")) {
+                int begin = steps.indexOf(writer + "1");
+                if (begin >= 0 && begin < index && index < steps.indexOf(writer + "2")) {
+                    return true;
                 }
+            }
+            return false;
+        }
+
+        private <T> T execute(String step, Supplier<T> command) {
+            Gate gate = gates.get(step);
+            assertNotNull(gate, step);
+            gate.arrived.countDown();
+            if ("C2".equals(step) || "D2".equals(step)) {
+                assertFalse(writerActiveAt(TimingCase.actor(step) + "1"), "unexpected read CAS at " + step);
+            }
+            try {
+                assertTrue(gate.proceed.await(5, TimeUnit.SECONDS), "timeout waiting release for " + step);
+                T result = command.get();
+                assertTrue(gate.completed.complete(result), "duplicate command " + step);
+                return result;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new AssertionError(e);
+            } catch (RuntimeException | Error e) {
+                gate.completed.completeExceptionally(e);
+                throw e;
             }
         }
 
-        private void release(String step) {
+        private void awaitArrival(String step) throws InterruptedException {
             Gate gate = gates.get(step);
             assertNotNull(gate, step);
-            try {
-                assertTrue(gate.arrived.await(5, TimeUnit.SECONDS), "timeout waiting arrival for " + step);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new AssertionError(e);
-            }
+            assertTrue(gate.arrived.await(5, TimeUnit.SECONDS), "timeout waiting arrival for " + step);
+        }
+
+        private void release(String step) throws Exception {
+            awaitArrival(step);
+            Gate gate = gates.get(step);
             gate.proceed.countDown();
+            // Releasing a latch alone does not order commands on different Redis connections.
+            Object result = gate.completed.get(5, TimeUnit.SECONDS);
+            if (step.endsWith("1")) {
+                boolean busy = result instanceof ReadSnapshot ? ((ReadSnapshot) result).isReadDuringWrite()
+                        : ((WriteSnapshot) result).isHadActiveWrite();
+                assertEquals(writerActiveAt(step), busy, "unexpected active owner at " + step);
+                return;
+            }
+            String begin = TimingCase.actor(step) + "1";
+            if ("I2".equals(step) || "J2".equals(step) || writerActiveAt(begin)) {
+                assertEquals(Boolean.TRUE, result, "expected successful invalidation at " + step);
+                return;
+            }
+            List<String> between = steps.subList(steps.indexOf(begin) + 1, steps.indexOf(step));
+            boolean fenced = between.stream().anyMatch(Arrays.asList("U1", "V1", "R1", "I2", "J2")::contains);
+            assertEquals(fenced ? CasPutOutcome.VERSION_CONFLICT : CasPutOutcome.SUCCESS, result, step);
         }
 
         private boolean hasArrived(String step) {
@@ -858,6 +931,7 @@ class RedisAnnotationTimingMatrixIntegrationTest {
     private static final class Gate {
         private final CountDownLatch arrived = new CountDownLatch(1);
         private final CountDownLatch proceed = new CountDownLatch(1);
+        private final CompletableFuture<Object> completed = new CompletableFuture<>();
     }
 
     private static final class BlockingConsistencyRedisExecutor implements ConsistencyRedisExecutor {
@@ -886,9 +960,8 @@ class RedisAnnotationTimingMatrixIntegrationTest {
         public ReadSnapshot readSnapshot(byte[] versionKey, byte[] writeMarkerKey, long versionTtlMillis,
                                          long nowMillis, long writeMarkerTimeoutMillis,
                                          long writeMarkerKeyTtlMillis) {
-            arrive(readSnapshotStep());
-            return delegate.readSnapshot(versionKey, writeMarkerKey, versionTtlMillis, nowMillis,
-                    writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis);
+            return execute(readSnapshotStep(), () -> delegate.readSnapshot(versionKey, writeMarkerKey,
+                    versionTtlMillis, nowMillis, writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis));
         }
 
         @Override
@@ -906,9 +979,8 @@ class RedisAnnotationTimingMatrixIntegrationTest {
         public WriteSnapshot beginWrite(byte[] versionKey, byte[] writeMarkerKey, String ownerId, long nowMillis,
                                         long writeMarkerTimeoutMillis, long writeMarkerKeyTtlMillis,
                                         long versionTtlMillis) {
-            arrive(updateBeginStep());
-            return delegate.beginWrite(versionKey, writeMarkerKey, ownerId, nowMillis, writeMarkerTimeoutMillis,
-                    writeMarkerKeyTtlMillis, versionTtlMillis);
+            return execute(updateBeginStep(), () -> delegate.beginWrite(versionKey, writeMarkerKey, ownerId,
+                    nowMillis, writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis, versionTtlMillis));
         }
 
         @Override
@@ -916,10 +988,9 @@ class RedisAnnotationTimingMatrixIntegrationTest {
                                     String ownerId, byte[] value, long cacheTtlMillis, long versionTtlMillis,
                                     long nowMillis, long writeMarkerTimeoutMillis, long writeMarkerKeyTtlMillis,
                                     CasPutMode mode) {
-            arrive(casPutStep(mode));
-            return delegate.casPut(cacheKey, versionKey, writeMarkerKey, expectedVersion, ownerId, value,
-                    cacheTtlMillis, versionTtlMillis, nowMillis, writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis,
-                    mode);
+            return execute(casPutStep(mode), () -> delegate.casPut(cacheKey, versionKey, writeMarkerKey,
+                    expectedVersion, ownerId, value, cacheTtlMillis, versionTtlMillis, nowMillis,
+                    writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis, mode));
         }
 
         @Override
@@ -932,26 +1003,24 @@ class RedisAnnotationTimingMatrixIntegrationTest {
         @Override
         public boolean deleteAndEndWrite(byte[] cacheKey, byte[] writeMarkerKey, String ownerId, long nowMillis,
                                          long writeMarkerTimeoutMillis, long writeMarkerKeyTtlMillis) {
-            arrive(casPutStep(CasPutMode.WRITE_UPDATE));
-            return delegate.deleteAndEndWrite(cacheKey, writeMarkerKey, ownerId, nowMillis, writeMarkerTimeoutMillis,
-                    writeMarkerKeyTtlMillis);
+            return execute(casPutStep(CasPutMode.WRITE_UPDATE), () -> delegate.deleteAndEndWrite(
+                    cacheKey, writeMarkerKey, ownerId, nowMillis, writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis));
         }
 
         @Override
         public boolean invalidateAndEndWrite(byte[] cacheKey, byte[] versionKey, byte[] writeMarkerKey, String ownerId,
                                              long versionTtlMillis, long nowMillis, long writeMarkerTimeoutMillis,
                                              long writeMarkerKeyTtlMillis) {
-            arrive(casPutStep(CasPutMode.WRITE_UPDATE));
-            return delegate.invalidateAndEndWrite(cacheKey, versionKey, writeMarkerKey, ownerId, versionTtlMillis,
-                    nowMillis, writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis);
+            return execute(casPutStep(CasPutMode.WRITE_UPDATE), () -> delegate.invalidateAndEndWrite(
+                    cacheKey, versionKey, writeMarkerKey, ownerId, versionTtlMillis, nowMillis,
+                    writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis));
         }
 
         @Override
         public boolean invalidate(byte[] cacheKey, byte[] versionKey, byte[] writeMarkerKey, long versionTtlMillis,
                                   long nowMillis, long writeMarkerTimeoutMillis, long writeMarkerKeyTtlMillis) {
-            arrive(invalidateStep());
-            return delegate.invalidate(cacheKey, versionKey, writeMarkerKey, versionTtlMillis, nowMillis,
-                    writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis);
+            return execute(invalidateStep(), () -> delegate.invalidate(cacheKey, versionKey, writeMarkerKey,
+                    versionTtlMillis, nowMillis, writeMarkerTimeoutMillis, writeMarkerKeyTtlMillis));
         }
 
         @Override
@@ -959,11 +1028,9 @@ class RedisAnnotationTimingMatrixIntegrationTest {
             return delegate.putIfAbsent(cacheKey, value, cacheTtlMillis);
         }
 
-        private void arrive(String step) {
+        private <T> T execute(String step, Supplier<T> command) {
             TimingController current = controller;
-            if (current != null && step != null) {
-                current.arrive(step);
-            }
+            return current == null || step == null ? command.get() : current.execute(step, command);
         }
 
         private String readSnapshotStep() {

@@ -15,11 +15,15 @@ import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CachedAutoRefreshManagerTest {
@@ -121,6 +125,94 @@ class CachedAutoRefreshManagerTest {
         assertEquals(1, cache.removes.get());
         assertEquals(1, target.calls.get());
         manager.destroy();
+    }
+
+    @Test
+    void concurrentRefreshNowMustWaitForTheBlockedLoad() throws Exception {
+        CachedAutoRefreshProperties properties = new CachedAutoRefreshProperties();
+        properties.setPoolSize(2);
+        CachedAutoRefreshManager manager = new CachedAutoRefreshManager(properties, new FakeRedisLeaseService(true));
+        ExecutorService callers = Executors.newFixedThreadPool(2);
+        CountDownLatch loading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch secondStarted = new CountDownLatch(1);
+        CountDownLatch returned = new CountDownLatch(2);
+        AtomicInteger completed = new AtomicInteger();
+        Target target = new Target();
+        target.onLoad = () -> {
+            loading.countDown();
+            try {
+                if (release.await(10, TimeUnit.SECONDS)) {
+                    completed.incrementAndGet();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        try {
+            SuccessfulRemoveCache cache = new SuccessfulRemoveCache();
+            manager.registerTasks(Collections.singletonList(definition(cache, target, 3_600_000)));
+            Runnable refresh = () -> {
+                manager.refreshNow();
+                returned.countDown();
+            };
+            Future<?> first = callers.submit(refresh);
+            assertTrue(loading.await(3, TimeUnit.SECONDS), "first call must reach the target");
+            Future<?> second = callers.submit(() -> {
+                secondStarted.countDown();
+                refresh.run();
+            });
+            assertTrue(secondStarted.await(3, TimeUnit.SECONDS));
+            returned.await(500, TimeUnit.MILLISECONDS);
+            assertEquals(1, cache.removes.get());
+            assertEquals(1, target.calls.get());
+            assertEquals(0, completed.get());
+            assertEquals(2L, returned.getCount(), "neither refreshNow may return while the first load is blocked");
+            release.countDown();
+            first.get(3, TimeUnit.SECONDS);
+            second.get(3, TimeUnit.SECONDS);
+            assertEquals(2, target.calls.get(), "both calls must run a refresh");
+            assertEquals(2, completed.get(), "all invoked loads must finish before return");
+        } finally {
+            release.countDown();
+            callers.shutdownNow();
+            manager.destroy();
+        }
+    }
+
+    @Test
+    void manualRefreshCallbackMustNotCancelOrWaitForItsOwnCaller() throws Exception {
+        CachedAutoRefreshManager manager = manager();
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        CountDownLatch reentered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch returned = new CountDownLatch(1);
+        Target target = new Target();
+        target.onLoad = () -> {
+            manager.refreshNow();
+            reentered.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        try {
+            manager.registerTasks(Collections.singletonList(definition(new SuccessfulRemoveCache(), target, 3_600_000)));
+            Future<?> outer = caller.submit(() -> {
+                manager.refreshNow();
+                returned.countDown();
+            });
+            assertTrue(reentered.await(3, TimeUnit.SECONDS), "a callback must not wait for its own worker");
+            assertFalse(returned.await(250, TimeUnit.MILLISECONDS), "the caller still has a running load");
+            release.countDown();
+            outer.get(3, TimeUnit.SECONDS);
+            assertEquals(1, target.calls.get());
+        } finally {
+            release.countDown();
+            caller.shutdownNow();
+            manager.destroy();
+        }
     }
 
     @Test

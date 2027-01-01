@@ -1,6 +1,7 @@
 package com.qingteng.cacheenhance.jetcache.consistency.core;
 
 import com.alicp.jetcache.CacheGetResult;
+import com.alicp.jetcache.CacheResultCode;
 import com.qingteng.cacheenhance.jetcache.consistency.context.ConsistencyCacheContext;
 import com.qingteng.cacheenhance.jetcache.consistency.context.ConsistencyOperationType;
 import com.qingteng.cacheenhance.jetcache.consistency.context.VersionContext;
@@ -17,7 +18,7 @@ import java.util.List;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AnnotationTimingMatrixTest {
@@ -61,7 +62,7 @@ class AnnotationTimingMatrixTest {
         if (order.indexOf("I2") < order.indexOf("C1")) {
             assertEquals("new-after-invalidate", matrix.cache.get("k"), name);
         } else {
-            assertFalse(matrix.cache.GET("k").isSuccess(), name);
+            assertEquals(CacheResultCode.NOT_EXISTS, matrix.cache.GET("k").getResultCode(), name);
         }
     }
 
@@ -87,7 +88,7 @@ class AnnotationTimingMatrixTest {
         if (order.indexOf("I2") < order.indexOf("U1")) {
             assertEquals("updated", matrix.cache.get("k"), name);
         } else {
-            assertFalse(matrix.cache.GET("k").isSuccess(), name);
+            assertEquals(CacheResultCode.NOT_EXISTS, matrix.cache.GET("k").getResultCode(), name);
         }
     }
 
@@ -99,7 +100,7 @@ class AnnotationTimingMatrixTest {
 
         matrix.run(order);
 
-        assertFalse(matrix.cache.GET("k").isSuccess(), name);
+        assertEquals(CacheResultCode.NOT_EXISTS, matrix.cache.GET("k").getResultCode(), name);
     }
 
     static Stream<Object[]> cachedVsCachedOrders() {
@@ -171,7 +172,7 @@ class AnnotationTimingMatrixTest {
     private static void assertCacheState(Matrix matrix, String expectedValue, String message) {
         CacheGetResult<String> result = matrix.cache.GET("k");
         if (expectedValue == null) {
-            assertFalse(result.isSuccess(), message);
+            assertEquals(CacheResultCode.NOT_EXISTS, result.getResultCode(), message);
             return;
         }
         assertTrue(result.isSuccess(), message);
@@ -190,13 +191,14 @@ class AnnotationTimingMatrixTest {
         private VersionContext updateContext;
         private VersionContext newerUpdateContext;
         private boolean invalidated;
-        private String dbValue = "old";
 
         private void run(List<String> order) {
             try {
                 for (String step : order) {
                     step(step);
                 }
+                assertEquals(0, executor.markerCount(cache.writeMarkerKey("k")), order.toString());
+                assertTrue(ConsistencyCacheContext.isEmpty(), order.toString());
             } finally {
                 ConsistencyCacheContext.clear();
             }
@@ -223,25 +225,23 @@ class AnnotationTimingMatrixTest {
                     readLoadCas(secondCachedVersion, secondCachedOwnerId, secondCachedHit, "old-b");
                     return;
                 case "U1":
-                    updateContext = cache.beginWriteUpdate("k", 0, null);
+                    updateContext = beginWriter();
                     return;
                 case "U2":
-                    dbValue = "updated";
                     writeUpdateCas(updateContext, "updated");
                     return;
                 case "V1":
-                    newerUpdateContext = cache.beginWriteUpdate("k", 0, null);
+                    newerUpdateContext = beginWriter();
                     return;
                 case "V2":
                     writeUpdateCas(newerUpdateContext, "newer");
                     return;
                 case "I2":
-                    dbValue = "invalidated";
-                    cache.remove("k");
+                    assertTrue(cache.REMOVE("k").isSuccess());
                     invalidated = true;
                     return;
                 case "J2":
-                    cache.remove("k");
+                    assertTrue(cache.REMOVE("k").isSuccess());
                     return;
                 default:
                     throw new IllegalArgumentException(step);
@@ -264,17 +264,35 @@ class AnnotationTimingMatrixTest {
             }
             VersionContext context = ConsistencyCacheContext.push("k", version, ConsistencyOperationType.READ_LOAD, ownerId);
             try {
-                cache.put("k", value);
+                boolean permitted = ownerId == null && version == executor.version(cache.versionKey("k"));
+                assertEquals(permitted, cache.PUT("k", value).isSuccess(), "unexpected read fill result");
             } finally {
                 ConsistencyCacheContext.pop(context);
             }
         }
 
+        // This driver interleaves actors on one thread. Only the actor owning
+        // the current step may be on the stack, even for U1,V1,U2,V2.
+        private VersionContext beginWriter() {
+            VersionContext writer = cache.beginWriteUpdate("k", 0, null);
+            ConsistencyCacheContext.pop(writer);
+            return writer;
+        }
+
         private void writeUpdateCas(VersionContext context, String value) {
+            ConsistencyCacheContext.push(context);
             try {
-                cache.put("k", value);
+                assertSame(context, ConsistencyCacheContext.peek(cache, "k"));
+                boolean permitted = !context.isWriteStartedWithActiveMarker()
+                        && context.getVersion() == executor.version(cache.versionKey("k"));
+                assertEquals(permitted, cache.PUT("k", value).isSuccess(), "unexpected update result");
+                assertTrue(context.isWriteMarkerCleared(), "writer did not consume its own marker");
             } finally {
-                ConsistencyCacheContext.pop(context);
+                try {
+                    cache.endWriteUpdate(context);
+                } finally {
+                    ConsistencyCacheContext.pop(context);
+                }
             }
         }
 
