@@ -80,11 +80,21 @@ python3 scripts/lab.py soak --seconds 60
 
 [连接故障实验](src/test/java/com/qingteng/cacheenhance/lab/TransportProbe.java) 先核对本轮临时 Redis 的运行标识，再暂停服务端处理，使第一次失效超时。要求只补试一次、版本推进且旧快照无法回填。随后断开实验客户端的连接，验证 Lettuce 重连后客户端编号变化，并能用新版本回填。它没有覆盖网络分区、长时间离线或 Redis 主从切换。
 
-## 24 小时稳定性验证
+## 限时与 24 小时稳定性验证
+
+根据可用窗口选择一组命令。为启动容器、编译和检查结果预留时间。每次重跑使用新的输出目录。
 
 ```sh
-python3 scripts/lab.py soak --seconds 86400
+# 3 小时 30 分钟
+python3 scripts/lab.py soak --seconds 12600 --out labs/results/soak-210m
+python3 scripts/check_soak.py labs/results/soak-210m --seconds 12600
+
+# 独立的 24 小时测试
+python3 scripts/lab.py soak --seconds 86400 --out labs/results/soak-24h
+python3 scripts/check_soak.py labs/results/soak-24h --seconds 86400
 ```
+
+[验收脚本](../../scripts/check_soak.py)要求目标时长与本次运行配置一致、状态为 `passed`、起止时间完整。它逐行核对轮数、三类计数、采样进度和最大间隔。首条记录在第一轮成功后才写入，最后一条记录写完后还要等写进程正常退出并通过 Surefire 检查。单看 CSV 首尾时间差或最后一行都可能误判。CI 用 15 秒样本验证流程，并用缺行、计数错误、时长不足等反例检查验收逻辑。
 
 [SoakProbe.java](src/test/java/com/qingteng/cacheenhance/lab/SoakProbe.java) 在两个长驻 JVM 中运行。读侧使用可重复读，写侧使用读已提交。每轮让一次慢读跨过另一个进程的事务，依次轮换提交更新、回滚更新、提交失效。每轮都检查已提交值、下一次读取前的缓存状态、残留写标记和后续恢复。轮间等待约 200 ms，适合检测长期反复交错下的异常，不能充当饱和压测。
 

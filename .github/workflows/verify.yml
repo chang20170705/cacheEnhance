@@ -49,6 +49,8 @@ jobs:
             backend/**/pom.xml
             labs/**/pom.xml
             examples/**/pom.xml
+      - name: Reject incomplete soak evidence
+        run: python3 -m unittest discover -s scripts -p 'test_check_soak.py'
       - name: Verify fresh artifacts in the standalone consumer
         run: python3 scripts/demo.py
       - name: Exercise MySQL isolation, transaction overlap and crash controls
@@ -60,7 +62,8 @@ jobs:
           python3 scripts/lab.py benchmark --rounds 1 --ops 300 --threads 4
           python3 scripts/lab.py memory --keys 1000
           python3 scripts/lab.py multi --rounds 1 --ops 1000 --threads 4
-          python3 scripts/lab.py soak --seconds 15
+          python3 scripts/lab.py soak --seconds 15 --out labs/results/soak
+          python3 scripts/check_soak.py labs/results/soak --seconds 15
       - uses: actions/upload-artifact@v4
         if: always()
         with:
