@@ -48,6 +48,9 @@ jobs:
           cache-dependency-path: |
             backend/**/pom.xml
             labs/**/pom.xml
+            examples/**/pom.xml
+      - name: Verify fresh artifacts in the standalone consumer
+        run: python3 scripts/demo.py
       - name: Exercise MySQL isolation, transaction overlap and crash controls
         run: python3 scripts/lab.py mysql
       - name: Verify Redis timeout and reconnection

@@ -12,7 +12,7 @@
 
 第一次读到 A 很好解释，查询开始得早。第二次就麻烦了。写请求早已成功，数据库也没回滚，为什么一个已经结束的写操作，会被一条查询“改回去”？
 
-如果你碰到的是另一种现象，Redis 已经没有 A，用户却依然读到了 A，可以直接看[故障复盘与双 JVM 实验](consistency-postmortem-zh.md)。
+如果你碰到的是另一种现象，Redis 已经没有 A，用户却依然读到了 A，可以直接看[故障复盘与多 JVM 实验](consistency-postmortem-zh.md)。
 
 ## 一条读请求，最后还有一次写
 
@@ -107,7 +107,7 @@ __jc_writing__:{product:42} → ZSET   活跃写操作集合 W
 
 ### 第一步，读请求在查库之前拿快照
 
-正常命中只返回已有值。未命中时，读请求调用 [readSnapshot 脚本](../backend/jetcache-redis-consistency-enhancer/src/main/java/com/qingteng/cacheenhance/jetcache/consistency/redis/LettuceConsistencyRedisExecutor.java#L47-L58)，在同一次 Lua 调用里清理超时标记，读出版本和活跃写入数。它只需记住 `(e, busy)`，其中 `busy` 表示取快照的那一刻有没有人在写。
+正常命中只返回已有值。未命中时，读请求调用 [readSnapshot 脚本](../backend/jetcache-redis-consistency-enhancer/src/main/java/com/qingteng/cacheenhance/jetcache/consistency/redis/LettuceConsistencyRedisExecutor.java#L54-L65)，在同一次 Lua 调用里清理超时标记，读出版本和活跃写入数。它只需记住 `(e, busy)`，其中 `busy` 表示取快照的那一刻有没有人在写。
 
 下面是按实际分支简化的伪代码。每个 atomic 块对应一次 Redis 原子操作，数据库访问在块外。
 
@@ -133,7 +133,7 @@ read(K):
 
 为什么版本和标记必须一起读取？试着把操作拆成两条命令。读取方先看到没有人在写，写入方马上登记 owner 并把版本推进到 8，读取方再取版本 8。于是它拼出一份 `(8, false)` 的快照，在写事务提交前查到了 A。这两条 Redis 命令各自都正确，组合起来却授权了一次错误回填。
 
-同理，[版本检查和缓存写入](../backend/jetcache-redis-consistency-enhancer/src/main/java/com/qingteng/cacheenhance/jetcache/consistency/redis/LettuceConsistencyRedisExecutor.java#L94-L101)也要放在同一段 Lua 里，否则写方可能在比较通过与 SET 之间插入一次新更新。这就是这里的 CAS，即比较通过才写入。
+同理，[版本检查和缓存写入](../backend/jetcache-redis-consistency-enhancer/src/main/java/com/qingteng/cacheenhance/jetcache/consistency/redis/LettuceConsistencyRedisExecutor.java#L101-L108)也要放在同一段 Lua 里，否则写方可能在比较通过与 SET 之间插入一次新更新。这就是这里的 CAS，即比较通过才写入。
 
 ### 第二步，写入从业务方法执行之前开始
 
@@ -158,7 +158,7 @@ finishUpdate(K, owner, e, overlap, value):
             删除 V，递增 E
 ```
 
-这里把两条实现路径合并画在一起。若开始时已经看见其他写入，Java 直接选用失效脚本。否则进入 [写侧 CAS](../backend/jetcache-redis-consistency-enhancer/src/main/java/com/qingteng/cacheenhance/jetcache/consistency/redis/LettuceConsistencyRedisExecutor.java#L103-L121)，使用 ZREM 的返回值检查这个 owner 是否仍有效。正常成功只在开始时推进一次版本。
+这里把两条实现路径合并画在一起。若开始时已经看见其他写入，Java 直接选用失效脚本。否则进入 [写侧 CAS](../backend/jetcache-redis-consistency-enhancer/src/main/java/com/qingteng/cacheenhance/jetcache/consistency/redis/LettuceConsistencyRedisExecutor.java#L110-L128)，使用 ZREM 的返回值检查这个 owner 是否仍有效。正常成功只在开始时推进一次版本。
 
 写标记已经超时，为什么不能简单返回失败？假设写入方登记版本 8 后停顿，标记超时。读请求看到 `(8, false)`，在数据库提交之前读出 A。如果写方提交 B 后只删除缓存，读请求仍能带着 8 回来填 A。**失效时再次递增版本**，才能让这张快照失效。对于 `@CacheInvalidate`，删除业务值和推进版本同样需要原子执行。
 
@@ -201,7 +201,7 @@ redis.consistency | slow read=A | DB=B | Redis=B | next read=B
 
 再按代码走一次。W2 登记时看到 W1，所以它提交后会删除旧缓存，版本从 9 增加到 10，同时只移除 W2。W1 回来时，自己的预期版本是 8，Redis 当前已经是 10，它也只能失效，版本推进到 11。两次写操作都完成时，缓存为空。下一次请求查主库，拿到 B，才把它填进版本 11。
 
-这里还有一个实现细节。Java 必须保留“当初看到其他写入”这件事。假如只在收尾时检查 W，另一个写入可能早已退出。组件在 [写操作上下文](../backend/jetcache-redis-consistency-enhancer/src/main/java/com/qingteng/cacheenhance/jetcache/consistency/context/VersionContext.java) 中保存 owner 和重叠信息，在 [操作服务](../backend/jetcache-redis-consistency-enhancer/src/main/java/com/qingteng/cacheenhance/jetcache/consistency/core/ConsistencyCacheOperationService.java#L530-L554) 里决定用哪条脚本。
+这里还有一个实现细节。Java 必须保留“当初看到其他写入”这件事。假如只在收尾时检查 W，另一个写入可能早已退出。组件在 [写操作上下文](../backend/jetcache-redis-consistency-enhancer/src/main/java/com/qingteng/cacheenhance/jetcache/consistency/context/VersionContext.java) 中保存 owner 和重叠信息，在 [操作服务](../backend/jetcache-redis-consistency-enhancer/src/main/java/com/qingteng/cacheenhance/jetcache/consistency/core/ConsistencyCacheOperationService.java#L557-L580) 里决定用哪条脚本。
 
 ## 试着删掉一道保护，看看测试能不能发现
 
@@ -389,24 +389,62 @@ sequenceDiagram
 
 我们把[多 JVM 实验](experiments/run-cross-jvm.py)和[技术复盘](consistency-postmortem-zh.md)一起放进了仓库。复盘里还记录了一个更难靠版本号发现的问题。批量更新时，两个用户的键都合法、版本也都正确，仅仅调换了数组顺序，两个用户的返回值就可能写反。文中给出了检测位置、事务处理表和完整复跑命令。
 
+## 如果提交后写进程直接消失，谁来删缓存？
+
+我们用两个 Spring Boot 进程连接同一个 MySQL 8.4 主库。把开头的慢读实验分别放到读已提交和可重复读事务里，在同一连接上再查一次。写进程提交 B 后，前者第二次查询能看到 B，后者仍看到 A。为了让两种隔离级别都面临旧值回填的风险，读方法始终返回第一次查到的 A。
+
+| 写进程做了什么 | 下一次业务查询前 Redis 里是什么 | 下一次业务查询得到什么 |
+| --- | --- | --- |
+| 原生 JetCache 更新 B，慢读随后回填 | A | 命中 A |
+| 增强版更新 B，慢读随后回填 | B | 命中 B |
+| 增强版失效，慢读随后回填 | 空 | 回源一次得到 B |
+
+接下来，换一个初始条件。缓存里本来就有 A。我们让 MySQL 提交 B，在写进程来得及执行失效前终止它。**下一次读取直接命中 A，连回源都没有发生。** 没有旧回填要拦截，也没有失效请求能重试。测试在另一个进程显式执行带版本的失效，下一次才查到 B。
+
+这个实验决定了接入条件。如果业务必须覆盖崩溃窗口，就需要在数据库事务内可靠记录待补偿的键，恢复后重放失效，或让关键读取直接查主库。组件自身不提供跨库原子提交。[两种隔离级别的 12 条结果](results/mysql.csv)还包括事务回滚和 InnoDB 记录锁竞争。
+
+## 同样是九读一写，流量压在哪个键上？
+
+我们用 8 个线程对比原生 JetCache 和 CacheEnhance，业务值为 256 字节。每组预热后跑三轮，轮换先后顺序。读请求使用相同的加载器，写请求更新内存数据源后失效缓存。下表列出各轮吞吐和 P99 的中位数，**时间只覆盖缓存实验，不含 MySQL 或 HTTP**。
+
+| 访问分布 | 原生 → 增强，操作数/秒 | 原生 → 增强，P99 |
+| --- | ---: | ---: |
+| 全部命中 | 5,566 → 5,815 | 3.11 → 3.50 ms |
+| 128 个键，1% 写 | 6,011 → 5,736 | 3.85 → 4.96 ms |
+| 128 个键，10% 写 | 4,775 → 4,204 | 5.97 → 7.33 ms |
+| 1 个键，10% 写 | 4,060 → 2,693 | 5.34 → 10.77 ms |
+
+在这台开发机上，全命中时两组都只需一次 GET，几轮短测不足以判断谁更快。更值得关注的是最后两行。把相同比例的写入集中到同一个键，增强版相对原生的吞吐降幅从 12.0% 增至 33.7%。热点组每轮 10,000 个业务操作，Redis 服务端命令计数中位数从 11,145 增至 27,674。这里包含 Lua 内部命令，不能按网络往返次数计算。
+
+等待者重读也有成本。我们依次测试了 48 个空键。每个键同时收到 8 个请求，加载器额外等待 3 ms。两组 JetCache 都只回源 48 次，但原生 JetCache 允许等待者复用先前线程的结果，增强版的等待者需要重读 Redis。两组的 P99 分别是 7.39 ms 和 15.18 ms。前面 R2 重新读到 B 的那一步，在这里能看出实际代价。
+
+容量也要单算。我们装入 100 万个业务键，键长 24 字节，256 字节的值经 Java 序列化后占 410 字节。原生每个业务键平均占用 560.89 字节，增强版连同版本键为 673.71 字节，Redis 总计多用 **107.6 MiB，约 20.1%**。这个静态样本没有活跃写标记，也不含业务值过期后仍在保留期内的额外版本键。
+
+[实测报告与原始数据](benchmark-zh.md)给出了运行环境、命令和各轮分布。[稳定性短测](results/soak-smoke.csv)已完成 15 秒流程检查，本文记录时 24 小时长测尚未完成。
+
 ## 哪些地方值得用，哪些地方可以省下这笔成本
 
 评估时，先看同一个键在一次回源期间会被失效几次。假设商品详情查库要 50 毫秒，库存变化每隔 20 毫秒就让这份详情缓存失效。查询开始时读到版本 10，回填时可能已经是 12。CAS 拒绝这次回填，下一次查询又遇到同样的情况。即使全站删除量很低，集中在这一个键上的失效也足以让它长期无法命中。
 
 还有一种反复回源的情况完全不涉及 CAS 冲突。业务查询一直返回 `null`，且没有启用空值缓存，下一次请求自然还会查库。是否缓存“查无此记录”由业务方决定，缓存空值后要记得在新增记录时让它失效。
 
-如果你维护的是商品详情、频繁变更的业务配置，或者用户更新后会立刻回看的资料，建议先选一个经常出现旧值投诉的键做验证。把它的命中率、回源次数、Redis 内存和请求 P99 延迟，与原配置放在一起比较。
+试点时可以先挑一个读多写少、用户更新后会立刻回看的资料页。如果商品详情里标题几天才改一次，库存每秒都在变，先考虑把两者分开缓存。若业务能接受一个短 TTL 内的旧数据，普通缓存可能已经足够。支付前核价、扣库存等关键决策仍应走可信主库和业务事务。
 
-代价是具体的。读未命中时要取得快照，写入时要维护版本和标记，冲突会造成额外回源。业务如果能接受一个短 TTL 内的旧数据，普通缓存可能已经足够。这也是我们把增强能力做成可选缓存类型的原因。
+接入前请核对[单键一致性保障规范](consistency-contract-zh.md)。各实例需要读同一个可信主库，使用一致的 Redis 物理键和版本协议，所有相关写入口都要更新或失效。通过 Spring 代理调用，让缓存切面包围事务切面。版本和写标记的有效期必须覆盖在途请求。延迟从库、本地多级缓存和绕过协议的手动写入都不在保障范围内。
 
-它的边界也很明确。当前保护的是单个 Redis 远程缓存键，所有相关写入都要遵守同一协议。数据库提交和 Redis 执行之间仍有时间差。进程在这段时间崩溃、读取延迟从库、版本键被淘汰后重建成同一个数字，都需要额外处理。跨键原子性、本地多级缓存和直接调用 `putIfAbsent` 同样不在本次承诺内。
+### 上线后，怎么知道它在做什么？
+
+在 Spring Boot 应用引入 Actuator 和 Prometheus 适配器，确保有可唯一选中的 `MeterRegistry`。让 Prometheus 分别抓取每个 JVM 受保护的管理端点，再导入[Grafana 看板](../monitoring/README.md)。排查时可以从两个问题开始。
+
+- **为什么回源变多？** 把 `cache.consistency.fill.rejected`、`cache.consistency.write.overlap` 和实际 SQL 次数放到同一时间轴。一次读回填 CAS 冲突会同时增加 `cas.conflict` 和 `fill.rejected`，加总会重复计数。
+- **为什么用户仍然读到旧值？** 先查 `cache.consistency.invalidate.failure` 和补偿队列，再核对提交时间与进程重启时间。刚才的崩溃实验里，进程甚至没机会记录一次失效失败。
 
 ## 把你遇到的时序带来
 
 我们最想收到的是一条能让测试失败的时序。比如，读请求在哪一步拿到 A，哪一个事务提交了 B，Redis 当时是什么值，最后一条独立查询又读到了什么。附上 JetCache 版本、事务传播方式和去敏后的最小代码，就能把问题变成下一条回归用例。
 
-如果你也在用 JetCache，可以先看中文 README，再跑一次上面的对照实验。项目还提供固定参数的 `@CachedAutoRefresh` 自动刷新模块，可以按需要单独使用。
+如果你也在用 JetCache，可以先跑[Spring Boot 示例](../examples/spring-boot-demo/README_zh.md)，再在仓库根目录执行 `python3 scripts/lab.py mysql`。对照输出里的 `db`、`cache_before_read`、`next_read` 三列，结合对应的调度步骤，就能区分回滚、慢读覆盖和提交后失效遗漏。环境与复跑方法见[实验说明](../labs/cache-lab/README.md)。
 
-从 `0.2.0-SNAPSHOT` 起，项目采用源码可见许可，允许按条款商用、修改和再分发，禁止将受限内容交给 Claude 解析。历史版本已授予的 Apache-2.0 权利继续有效，使用前请阅读对应版本的 LICENSE。
+从 `0.2.0-SNAPSHOT` 起，项目采用源码可见许可，允许按条款商用、修改和再分发，禁止将受限内容交给 Claude 解析。历史版本已授予的 Apache-2.0 权利继续有效，使用前请阅读对应版本的 [LICENSE](../LICENSE)。
 
 **项目地址**　[github.com/chang20170705/cacheEnhance](https://github.com/chang20170705/cacheEnhance)

@@ -13,9 +13,23 @@
     <name>JetCacheEnhancerProject</name>
     <description>Aggregator and dependency management for JetCache enhancer modules.</description>
 
+    <url>https://github.com/chang20170705/cacheEnhance</url>
+    <developers>
+        <developer>
+            <id>chang20170705</id>
+            <name>chang20170705</name>
+            <url>https://github.com/chang20170705</url>
+        </developer>
+    </developers>
+    <scm>
+        <connection>scm:git:https://github.com/chang20170705/cacheEnhance.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/chang20170705/cacheEnhance.git</developerConnection>
+        <url>https://github.com/chang20170705/cacheEnhance</url>
+    </scm>
     <licenses>
         <license>
             <name>CacheEnhance Source-Available License 1.0 (Claude processing restricted)</name>
+            <url>https://github.com/chang20170705/cacheEnhance/blob/main/LICENSE</url>
             <comments>See META-INF/LICENSE and META-INF/NOTICE for scope and prior licenses.</comments>
         </license>
     </licenses>
@@ -33,6 +47,39 @@
             <modules>
                 <module>../../labs/cache-lab</module>
             </modules>
+        </profile>
+        <profile>
+            <id>distribution</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-source-plugin</artifactId>
+                        <version>3.2.1</version>
+                        <executions>
+                            <execution>
+                                <id>sources</id>
+                                <goals><goal>jar-no-fork</goal></goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-javadoc-plugin</artifactId>
+                        <version>3.4.0</version>
+                        <configuration>
+                            <doclint>all,-missing</doclint>
+                            <detectJavaApiLink>false</detectJavaApiLink>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <id>javadocs</id>
+                                <goals><goal>jar</goal></goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
         </profile>
     </profiles>
 
@@ -169,6 +216,11 @@
         </resources>
         <pluginManagement>
             <plugins>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-install-plugin</artifactId>
+                    <version>3.1.2</version>
+                </plugin>
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-surefire-plugin</artifactId>

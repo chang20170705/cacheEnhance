@@ -26,14 +26,14 @@ MINIMUM_CASES = {
 }
 
 
-def check_reports(run_id):
+def check_reports(run_id, backend=BACKEND):
     total = 0
     required = dict(MINIMUM_CASES)
-    sources = sorted(BACKEND.glob("*/src/test/java/**/*Test.java"))
+    sources = sorted(backend.glob("*/src/test/java/**/*Test.java"))
     if not sources:
         raise SystemExit("No test sources found")
     for source in sources:
-        module = BACKEND / source.relative_to(BACKEND).parts[0]
+        module = backend / source.relative_to(backend).parts[0]
         name = ".".join(source.relative_to(module / "src/test/java").with_suffix("").parts)
         report = module / "target/surefire-reports" / f"TEST-{name}.xml"
         if not report.is_file():

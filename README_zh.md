@@ -93,6 +93,16 @@ Redis 通用基础能力。
 
 ## 快速开始
 
+### 用独立应用验证一次慢读
+
+准备 JDK 17、Maven 3.9.x、Python 3.8 以上版本和本地 Docker，然后在仓库根目录运行。
+
+```sh
+python3 scripts/demo.py
+```
+
+预期输出 `DEMO reader=A db=B redis=B next=B`。示例加载本次打包的 JAR，并检查七个 Prometheus 样本。详见[独立 Spring Boot 示例](examples/spring-boot-demo/README_zh.md)、[候选包与发布流程](docs/publishing-zh.md)和[技术短文](docs/launch-zh.md)。
+
 ### Maven 依赖
 
 按需引入模块。写后一致性增强：

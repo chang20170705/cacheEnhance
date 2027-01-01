@@ -93,6 +93,16 @@ Shared Redis utilities.
 
 ## Quick Start
 
+### Reproduce a late fill in a standalone application
+
+Use JDK 17, Maven 3.9.x, Python 3.8 or later and local Docker. From the repository root run the following command.
+
+```sh
+python3 scripts/demo.py
+```
+
+Look for `DEMO reader=A db=B redis=B next=B`. The example loads the newly built JARs and checks seven Prometheus samples. See the [Spring Boot demo](examples/spring-boot-demo/README.md) and [candidate packaging guide (Chinese)](docs/publishing-zh.md).
+
 ### Maven dependency
 
 Use the modules you need. For write-after consistency:
