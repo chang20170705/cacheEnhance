@@ -94,4 +94,4 @@ python3 scripts/lab.py soak --seconds 15
 [15 秒流程检查](results/soak-smoke.csv)完成 62 轮。稳定性按单次运行的实际时长分别报告。每轮都检查主库、Redis、写标记和下一次读取。最大成功间隔必须小于 120 秒，状态必须为 `passed`，且每个采样点都要符合计数规则。详见[运行与验收步骤](../labs/cache-lab/README.md)。
 
 - **24 小时计划已中断。** 2027-01-01，P0 快照 `865f736` 因时间预算提前停止。[最后一次采样](results/soak-p0-interrupted.csv)为 5,415 秒、16,577 轮，最大间隔 934 ms。[运行状态](results/soak-p0-interrupted.json)为 `failed`。该记录只用于追溯，不计入通过结果。
-- **210 分钟独立验证待验收。** 使用 `45223c5` 和全新容器，目标为连续运行 12,600 秒。两次数据不拼接，不能据此宣称完成 24 小时测试。
+- **210 分钟独立验证通过。** `45223c5` 在全新容器里以双 JVM 连续运行 12,600 秒，完成 38,205 轮，提交、回滚和失效各 12,735 轮。最大轮次间隔为 1,239 ms。[全部采样](results/soak-210m.csv)和[运行状态](results/soak-210m.json)可分别保存为同一目录下的 `soak.csv` 和 `status.json`，用 `python3 scripts/check_soak.py 目录 --seconds 12600` 重验。两次数据不拼接，尚无完整的 24 小时结果。

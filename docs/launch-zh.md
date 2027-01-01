@@ -17,7 +17,7 @@
 | 128 个键，1% 写 | 6,011 → 5,736 | 3.85 → 4.96 ms |
 | 单个热点键，10% 写 | 4,060 → 2,693 | 5.34 → 10.77 ms |
 
-100 万个业务键、键长 24 字节时，版本键让 Redis 静态占用增加了约 107.6 MiB。15 秒流程检查已通过，210 分钟独立测试待验收。尚无完整的 24 小时结果。[复现条件与原始数据](https://github.com/chang20170705/cacheEnhance/blob/main/docs/benchmark-zh.md)
+100 万个业务键、键长 24 字节时，版本键让 Redis 静态占用增加了约 107.6 MiB。双 JVM 的 210 分钟[独立测试](https://github.com/chang20170705/cacheEnhance/blob/main/docs/results/soak-210m.csv)已通过，完成 38,205 轮。尚无完整的 24 小时结果。[复现条件与原始数据](https://github.com/chang20170705/cacheEnhance/blob/main/docs/benchmark-zh.md)
 
 建议先选更新后会立刻回看的用户资料、读多写少的商品描述。各实例从可信主库回源，共享 Redis 单键协议，所有写入口都要参与，让 Spring 缓存切面包围事务切面。上线前可用 [Grafana 看板](https://github.com/chang20170705/cacheEnhance/blob/main/monitoring/README.md)对照回填拒绝、失效失败和业务侧的实际 SQL 次数。
 
