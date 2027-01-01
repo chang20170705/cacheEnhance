@@ -1,6 +1,8 @@
 // Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.core;
 
+import com.qingteng.cacheenhance.jetcache.consistency.metrics.ConsistencyMetrics;
+import com.qingteng.cacheenhance.jetcache.consistency.metrics.ConsistencyMetrics.Event;
 import com.alicp.jetcache.CacheResult;
 import com.alicp.jetcache.CacheResultCode;
 import com.alicp.jetcache.CacheValueHolder;
@@ -392,12 +394,19 @@ public class ConsistencyCacheOperationService<K, V> {
     }
 
     private boolean invalidate(byte[] key, byte[] version, byte[] marker, long ttl, VersionContext context) {
-        boolean success = context == null
-                ? redisExecutor.invalidate(key, version, marker, ttl, nowMillis(), writeMarkerTimeoutMillis(),
-                        writeMarkerKeyTtlMillis())
-                : redisExecutor.invalidateAndEndWrite(key, version, marker, context.getOwnerId(), ttl, nowMillis(),
-                        writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis());
+        boolean success;
+        try {
+            success = context == null
+                    ? redisExecutor.invalidate(key, version, marker, ttl, nowMillis(), writeMarkerTimeoutMillis(),
+                            writeMarkerKeyTtlMillis())
+                    : redisExecutor.invalidateAndEndWrite(key, version, marker, context.getOwnerId(), ttl, nowMillis(),
+                            writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis());
+        } catch (RuntimeException failure) {
+            ConsistencyMetrics.record(config.getMetrics(), Event.INVALIDATE_FAILURE, 1);
+            throw failure;
+        }
         if (!success) {
+            ConsistencyMetrics.record(config.getMetrics(), Event.INVALIDATE_FAILURE, 1);
             logger.error("Redis cache invalidation failed");
         } else if (context != null) {
             context.markWriteMarkerCleared();
@@ -432,6 +441,9 @@ public class ConsistencyCacheOperationService<K, V> {
                 VersionKeyGenerator.markerKey(physicalKey, config.getWriteMarkerKeyPrefix()), ownerId,
                 nowMillis(), writeMarkerTimeoutMillis(), writeMarkerKeyTtlMillis(),
                 versionTtlMillis(expireAfterWrite, timeUnit));
+        if (snapshot.isHadActiveWrite()) {
+            ConsistencyMetrics.record(config.getMetrics(), Event.WRITE_OVERLAP, 1);
+        }
         return ConsistencyCacheContext.push(new VersionContext(cache, key, physicalKey, snapshot.getVersion(),
                 ConsistencyOperationType.WRITE_UPDATE, ownerId, snapshot.isHadActiveWrite()));
     }
@@ -529,6 +541,10 @@ public class ConsistencyCacheOperationService<K, V> {
             return CacheResult.SUCCESS_WITHOUT_MSG;
         }
         if (outcome == CasPutOutcome.VERSION_CONFLICT) {
+            ConsistencyMetrics.record(config.getMetrics(), Event.CAS_CONFLICT, 1);
+            if (plan.mode == CasPutMode.READ_LOAD) {
+                ConsistencyMetrics.record(config.getMetrics(), Event.FILL_REJECTED, 1);
+            }
             return new CacheResult(CacheResultCode.FAIL, "version conflict");
         }
         return CacheResult.FAIL_WITHOUT_MSG;
@@ -550,6 +566,7 @@ public class ConsistencyCacheOperationService<K, V> {
                 ? CasPutMode.READ_LOAD
                 : CasPutMode.WRITE_UPDATE;
         if (mode == CasPutMode.READ_LOAD && READ_DURING_WRITE_OWNER.equals(context.getOwnerId())) {
+            ConsistencyMetrics.record(config.getMetrics(), Event.FILL_REJECTED, 1);
             return PutPlan.finished(new CacheResult(CacheResultCode.FAIL, "write in progress"));
         }
         if (mode == CasPutMode.WRITE_UPDATE && context.isWriteStartedWithActiveMarker()) {

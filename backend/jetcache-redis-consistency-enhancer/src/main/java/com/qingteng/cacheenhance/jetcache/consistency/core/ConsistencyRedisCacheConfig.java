@@ -1,5 +1,6 @@
 package com.qingteng.cacheenhance.jetcache.consistency.core;
 
+import com.qingteng.cacheenhance.jetcache.consistency.metrics.ConsistencyMetrics;
 import com.alicp.jetcache.redis.lettuce.RedisLettuceCacheConfig;
 import com.qingteng.cacheenhance.jetcache.consistency.redis.ConsistencyRedisExecutor;
 import com.qingteng.cacheenhance.jetcache.redis.JetCacheEnhancerRedisService;
@@ -18,6 +19,15 @@ public class ConsistencyRedisCacheConfig<K, V> extends RedisLettuceCacheConfig<K
     private volatile byte[][] metadataPrefixes;
     private JetCacheEnhancerRedisService redisService;
     private ConsistencyRedisExecutor redisExecutor;
+    private ConsistencyMetrics metrics = ConsistencyMetrics.NONE;
+
+    public ConsistencyMetrics getMetrics() {
+        return metrics;
+    }
+
+    public void setMetrics(ConsistencyMetrics metrics) {
+        this.metrics = java.util.Objects.requireNonNull(metrics, "metrics");
+    }
 
     public Duration getVersionTtlExtra() {
         return versionTtlExtra;

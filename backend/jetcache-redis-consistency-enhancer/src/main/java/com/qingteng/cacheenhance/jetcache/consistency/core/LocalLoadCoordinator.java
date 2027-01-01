@@ -1,5 +1,7 @@
 package com.qingteng.cacheenhance.jetcache.consistency.core;
 
+import com.qingteng.cacheenhance.jetcache.consistency.metrics.ConsistencyMetrics;
+import com.qingteng.cacheenhance.jetcache.consistency.metrics.ConsistencyMetrics.Event;
 import com.alicp.jetcache.CacheGetResult;
 import com.alicp.jetcache.CacheException;
 
@@ -14,6 +16,16 @@ import java.util.function.Supplier;
 /** One in-flight load per physical key on this cache. A signal never carries data. */
 final class LocalLoadCoordinator {
     private final ConcurrentHashMap<ByteBuffer, Load> active = new ConcurrentHashMap<>();
+
+    private final ConsistencyMetrics metrics;
+
+    LocalLoadCoordinator() {
+        this(ConsistencyMetrics.NONE);
+    }
+
+    LocalLoadCoordinator(ConsistencyMetrics metrics) {
+        this.metrics = metrics;
+    }
 
     private static final class Load {
         final Thread owner = Thread.currentThread();
@@ -39,6 +51,7 @@ final class LocalLoadCoordinator {
                 // A nested call cannot wait for itself or release its parent's slot.
                 return doubleCheckAndLoad.get();
             }
+            ConsistencyMetrics.record(metrics, Event.LOAD_WAIT, 1);
             boolean completed;
             try {
                 if (timeout == null) {

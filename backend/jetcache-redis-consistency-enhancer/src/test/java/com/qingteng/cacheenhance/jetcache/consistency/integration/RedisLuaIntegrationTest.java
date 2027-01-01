@@ -1,6 +1,12 @@
 // Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.integration;
 
+import com.qingteng.cacheenhance.jetcache.consistency.core.ConsistencyRedisCacheConfig;
+import com.qingteng.cacheenhance.jetcache.consistency.core.ConsistentRedisCache;
+import com.qingteng.cacheenhance.jetcache.consistency.metrics.ConsistencyMetrics;
+import com.qingteng.cacheenhance.jetcache.consistency.metrics.MicrometerConsistencyMetrics;
+import com.qingteng.cacheenhance.jetcache.consistency.support.JavaSerialization;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import com.qingteng.cacheenhance.jetcache.consistency.redis.CasPutMode;
 import com.qingteng.cacheenhance.jetcache.consistency.redis.CasPutOutcome;
 import com.qingteng.cacheenhance.jetcache.consistency.redis.LettuceConsistencyRedisExecutor;
@@ -59,6 +65,64 @@ class RedisLuaIntegrationTest {
         if (client != null) {
             client.shutdown();
         }
+    }
+
+    private static ConsistentRedisCache<String, String> withFailures(ConsistencyMetrics metrics, AtomicInteger faults) {
+        ConsistencyRedisCacheConfig<String, String> config = new ConsistencyRedisCacheConfig<>();
+        config.setKeyPrefix(prefix);
+        config.setExpireAfterWriteInMillis(60_000);
+        config.setValueEncoder(JavaSerialization::serialize);
+        config.setValueDecoder(JavaSerialization::deserialize);
+        config.setMetrics(metrics);
+        config.setRedisService(new LettuceJetCacheEnhancerRedisService(commands) {
+            @Override
+            public Object eval(byte[] script, RedisScriptOutput output, byte[][] keys, byte[]... args) {
+                if (keys.length == 3 && args.length == 4 && faults.getAndDecrement() > 0) {
+                    throw new IllegalStateException("injected invalidation failure");
+                }
+                return super.eval(script, output, keys, args);
+            }
+        });
+        return new ConsistentRedisCache<>(config);
+    }
+
+    @Test
+    void countRetriesSeparatelyFromFinalFailures() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        try {
+            AtomicInteger faults = new AtomicInteger(1);
+            ConsistentRedisCache<String, String> cache = withFailures(new MicrometerConsistencyMetrics(registry), faults);
+            assertTrue(cache.PUT("retry", "A").isSuccess());
+            assertTrue(cache.REMOVE("retry").isSuccess());
+            assertNull(commands.get(cache.cacheKey("retry")));
+            assertEquals(1, registry.get("cache.consistency.invalidate.retry").counter().count());
+            assertEquals(0, registry.get("cache.consistency.invalidate.failure").counter().count());
+            faults.set(2);
+            assertTrue(cache.PUT("retry", "B").isSuccess());
+            assertFalse(cache.REMOVE("retry").isSuccess());
+            assertEquals("B", cache.GET("retry").getValue());
+            assertEquals(2, registry.get("cache.consistency.invalidate.retry").counter().count());
+            assertEquals(1, registry.get("cache.consistency.invalidate.failure").counter().count());
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test
+    void brokenObserverCannotCancelCleanupOrChangeItsOutcome() {
+        AtomicInteger observed = new AtomicInteger();
+        AtomicInteger faults = new AtomicInteger(1);
+        ConsistentRedisCache<String, String> cache = withFailures((event, count) -> {
+            observed.incrementAndGet();
+            throw new IllegalStateException("observer unavailable");
+        }, faults);
+        assertTrue(cache.PUT("observer", "A").isSuccess());
+        assertTrue(cache.REMOVE("observer").isSuccess());
+        assertNull(commands.get(cache.cacheKey("observer")));
+        assertEquals(1, observed.get());
+        faults.set(2);
+        assertFalse(cache.REMOVE("observer").isSuccess());
+        assertEquals(3, observed.get());
     }
 
     @Test

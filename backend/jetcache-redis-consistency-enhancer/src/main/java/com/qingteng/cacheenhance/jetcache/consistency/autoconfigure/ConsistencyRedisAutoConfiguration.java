@@ -1,5 +1,6 @@
 package com.qingteng.cacheenhance.jetcache.consistency.autoconfigure;
 
+import com.qingteng.cacheenhance.jetcache.consistency.metrics.ConsistencyMetrics;
 import com.alicp.jetcache.CacheBuilder;
 import com.alicp.jetcache.CacheManager;
 import com.alicp.jetcache.SimpleCacheManager;
@@ -31,6 +32,9 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
+import org.springframework.beans.factory.annotation.Autowired;
+import com.qingteng.cacheenhance.jetcache.redis.lettuce.LettuceJetCacheEnhancerRedisService;
 import org.springframework.context.event.EventListenerFactory;
 import org.springframework.core.env.Environment;
 import org.springframework.transaction.config.TransactionManagementConfigUtils;
@@ -41,6 +45,7 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 @Configuration
+@Import(ConsistencyMetricsConfiguration.class)
 @AutoConfigureBefore(JetCacheAutoConfiguration.class)
 @Conditional(ConsistencyRedisAutoConfiguration.ConsistencyRedisCondition.class)
 public class ConsistencyRedisAutoConfiguration {
@@ -119,6 +124,13 @@ public class ConsistencyRedisAutoConfiguration {
 
         private final ObjectProvider<JetCacheEnhancerRedisService> redisServiceProvider;
 
+        private ConsistencyMetrics metrics = ConsistencyMetrics.NONE;
+
+        @Autowired(required = false)
+        void setMetrics(ConsistencyMetrics metrics) {
+            this.metrics = metrics;
+        }
+
         public ConsistencyRedisAutoInit() {
             this(null);
         }
@@ -137,6 +149,7 @@ public class ConsistencyRedisAutoConfiguration {
             RedisLettuceCacheConfig redisConfig = ((RedisLettuceCacheBuilder<?>) lettuceBuilder).getConfig();
             ConsistencyRedisCacheBuilder<?> builder = ConsistencyRedisCacheBuilder.createConsistencyRedisCacheBuilder();
             copyLettuceConfig(redisConfig, builder.getConfig());
+            builder.getConfig().setMetrics(metrics);
             JetCacheEnhancerRedisService redisService = redisServiceProvider == null ? null : redisServiceProvider.getIfAvailable();
             if (redisService != null) {
                 builder.getConfig().setRedisService(redisService);
@@ -162,10 +175,10 @@ public class ConsistencyRedisAutoConfiguration {
             }
             ConsistencyRedisExecutor executor;
             if (redisService != null) {
-                executor = new LettuceConsistencyRedisExecutor(redisService);
+                executor = new LettuceConsistencyRedisExecutor(redisService, metrics);
             } else {
                 Object commands = autoConfigureBeans.getCustomContainer().get(cacheAreaWithPrefix + ".commands");
-                executor = new LettuceConsistencyRedisExecutor(commands);
+                executor = new LettuceConsistencyRedisExecutor(new LettuceJetCacheEnhancerRedisService(commands), metrics);
             }
             autoConfigureBeans.getCustomContainer().put(key, executor);
             return executor;

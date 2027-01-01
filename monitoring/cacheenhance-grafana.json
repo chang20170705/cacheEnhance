@@ -1,0 +1,590 @@
+{
+  "id": null,
+  "uid": "cacheenhance-consistency-v1",
+  "title": "CacheEnhance · Redis 一致性诊断",
+  "description": "上方显示所选实例在时间范围内的估算增量，下方按抓取任务和实例显示每秒事件数。多种事件可由同一请求触发。",
+  "tags": ["CacheEnhance","JetCache","Redis"],
+  "timezone": "browser",
+  "editable": true,
+  "graphTooltip": 1,
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "30s",
+  "time": {"from": "now-1h","to": "now"},
+  "timepicker": {"refresh_intervals": ["15s","30s","1m","5m","15m","30m"]},
+  "templating": {
+    "list": [
+      {
+        "name": "prometheus",
+        "type": "datasource",
+        "label": "数据源",
+        "query": "prometheus",
+        "refresh": 1,
+        "options": [],
+        "current": {},
+        "multi": false,
+        "includeAll": false
+      },
+      {
+        "name": "job",
+        "type": "query",
+        "label": "抓取任务",
+        "datasource": {"type": "prometheus","uid": "${prometheus}"},
+        "query": {"query": "label_values({__name__=~\"cache_consistency_.+_total\"}, job)","refId": "StandardVariableQuery"},
+        "definition": "label_values({__name__=~\"cache_consistency_.+_total\"}, job)",
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".+",
+        "options": [],
+        "current": {"text": ["All"],"value": ["$__all"],"selected": true}
+      },
+      {
+        "name": "instance",
+        "type": "query",
+        "label": "实例",
+        "datasource": {"type": "prometheus","uid": "${prometheus}"},
+        "query": {
+          "query": "label_values({__name__=~\"cache_consistency_.+_total\",job=~\"$job\"}, instance)",
+          "refId": "StandardVariableQuery"
+        },
+        "definition": "label_values({__name__=~\"cache_consistency_.+_total\",job=~\"$job\"}, instance)",
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".+",
+        "options": [],
+        "current": {"text": ["All"],"value": ["$__all"],"selected": true}
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "失效失败 · 时段增量",
+      "description": "一次带版本的失效操作最终报告失败。先核对 Redis 可用性和业务提交结果，再决定是否补偿。按抓取样本估算所选时段的总增量，可能出现小数。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 8,"h": 4,"x": 0,"y": 0},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 1,
+          "noValue": "无样本",
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute","steps": [{"value": null,"color": "blue"},{"value": 1e-06,"color": "red"}]}
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"],"fields": "","values": false},
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum(increase(cache_consistency_invalidate_failure_total{job=~\"$job\",instance=~\"$instance\"}[$__range]))",
+          "instant": true,
+          "range": false,
+          "legendFormat": "失效失败"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "失效重试 · 时段增量",
+      "description": "发生补试的版本化失效。响应丢失时首次操作可能已执行，重试后仍失败会同时记入失效失败。按抓取样本估算所选时段的总增量，可能出现小数。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 8,"h": 4,"x": 8,"y": 0},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 1,
+          "noValue": "无样本",
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute","steps": [{"value": null,"color": "blue"},{"value": 1e-06,"color": "orange"}]}
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"],"fields": "","values": false},
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum(increase(cache_consistency_invalidate_retry_total{job=~\"$job\",instance=~\"$instance\"}[$__range]))",
+          "instant": true,
+          "range": false,
+          "legendFormat": "失效重试"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "清理过期写标记 · 时段增量",
+      "description": "只计写入登记与读取快照时实际清除的过期令牌。检查持锁时间、事务耗时与标记超时设置。按抓取样本估算所选时段的总增量，可能出现小数。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 8,"h": 4,"x": 16,"y": 0},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 1,
+          "noValue": "无样本",
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute","steps": [{"value": null,"color": "blue"},{"value": 1e-06,"color": "orange"}]}
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"],"fields": "","values": false},
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum(increase(cache_consistency_marker_expired_total{job=~\"$job\",instance=~\"$instance\"}[$__range]))",
+          "instant": true,
+          "range": false,
+          "legendFormat": "清理过期写标记"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "更新重叠 · 时段增量",
+      "description": "登记更新时已有活跃写入者。多次更新同一键可能使发布被拒并引发回源。按抓取样本估算所选时段的总增量，可能出现小数。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 6,"h": 4,"x": 0,"y": 4},
+      "fieldConfig": {
+        "defaults": {"unit": "none","decimals": 1,"noValue": "无样本","color": {"mode": "fixed","fixedColor": "blue"}},
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"],"fields": "","values": false},
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum(increase(cache_consistency_write_overlap_total{job=~\"$job\",instance=~\"$instance\"}[$__range]))",
+          "instant": true,
+          "range": false,
+          "legendFormat": "更新重叠"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "CAS 冲突 · 时段增量",
+      "description": "读回填、更新写入或显式 PUT 返回版本冲突。读回填冲突还会计入回填被拒。按抓取样本估算所选时段的总增量，可能出现小数。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 6,"h": 4,"x": 6,"y": 4},
+      "fieldConfig": {
+        "defaults": {"unit": "none","decimals": 1,"noValue": "无样本","color": {"mode": "fixed","fixedColor": "purple"}},
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"],"fields": "","values": false},
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum(increase(cache_consistency_cas_conflict_total{job=~\"$job\",instance=~\"$instance\"}[$__range]))",
+          "instant": true,
+          "range": false,
+          "legendFormat": "CAS 冲突"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "回填被拒 · 时段增量",
+      "description": "读快照中有活跃写入者，或回填 CAS 遭拒。检查回源时延与同键更新频率。按抓取样本估算所选时段的总增量，可能出现小数。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 6,"h": 4,"x": 12,"y": 4},
+      "fieldConfig": {
+        "defaults": {"unit": "none","decimals": 1,"noValue": "无样本","color": {"mode": "fixed","fixedColor": "purple"}},
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"],"fields": "","values": false},
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum(increase(cache_consistency_fill_rejected_total{job=~\"$job\",instance=~\"$instance\"}[$__range]))",
+          "instant": true,
+          "range": false,
+          "legendFormat": "回填被拒"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "同键加载等待 · 时段增量",
+      "description": "当前缓存实例按键协调加载时的等待次数。同一请求可能等待多次，无法据此推算节省的 SQL 次数。按抓取样本估算所选时段的总增量，可能出现小数。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 6,"h": 4,"x": 18,"y": 4},
+      "fieldConfig": {
+        "defaults": {"unit": "none","decimals": 1,"noValue": "无样本","color": {"mode": "fixed","fixedColor": "blue"}},
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"],"fields": "","values": false},
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum(increase(cache_consistency_load_wait_total{job=~\"$job\",instance=~\"$instance\"}[$__range]))",
+          "instant": true,
+          "range": false,
+          "legendFormat": "同键加载等待"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "失效失败 · 按实例",
+      "description": "一次带版本的失效操作最终报告失败。先核对 Redis 可用性和业务提交结果，再决定是否补偿。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 12,"h": 8,"x": 0,"y": 8},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "无样本",
+          "color": {"mode": "palette-classic"},
+          "custom": {
+            "axisLabel": "次/秒",
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 6,
+            "spanNulls": false,
+            "showPoints": "auto",
+            "stacking": {"mode": "none","group": "A"}
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"showLegend": true,"displayMode": "table","placement": "bottom","calcs": ["lastNotNull","max"]},
+        "tooltip": {"mode": "multi","sort": "desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum by (job, instance) (rate(cache_consistency_invalidate_failure_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{job}} / {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "失效重试 · 按实例",
+      "description": "发生补试的版本化失效。响应丢失时首次操作可能已执行，重试后仍失败会同时记入失效失败。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 12,"h": 8,"x": 12,"y": 8},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "无样本",
+          "color": {"mode": "palette-classic"},
+          "custom": {
+            "axisLabel": "次/秒",
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 6,
+            "spanNulls": false,
+            "showPoints": "auto",
+            "stacking": {"mode": "none","group": "A"}
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"showLegend": true,"displayMode": "table","placement": "bottom","calcs": ["lastNotNull","max"]},
+        "tooltip": {"mode": "multi","sort": "desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum by (job, instance) (rate(cache_consistency_invalidate_retry_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{job}} / {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "清理过期写标记 · 按实例",
+      "description": "只计写入登记与读取快照时实际清除的过期令牌。检查持锁时间、事务耗时与标记超时设置。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 12,"h": 8,"x": 0,"y": 16},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "无样本",
+          "color": {"mode": "palette-classic"},
+          "custom": {
+            "axisLabel": "次/秒",
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 6,
+            "spanNulls": false,
+            "showPoints": "auto",
+            "stacking": {"mode": "none","group": "A"}
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"showLegend": true,"displayMode": "table","placement": "bottom","calcs": ["lastNotNull","max"]},
+        "tooltip": {"mode": "multi","sort": "desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum by (job, instance) (rate(cache_consistency_marker_expired_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{job}} / {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "更新重叠 · 按实例",
+      "description": "登记更新时已有活跃写入者。多次更新同一键可能使发布被拒并引发回源。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 12,"h": 8,"x": 12,"y": 16},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "无样本",
+          "color": {"mode": "palette-classic"},
+          "custom": {
+            "axisLabel": "次/秒",
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 6,
+            "spanNulls": false,
+            "showPoints": "auto",
+            "stacking": {"mode": "none","group": "A"}
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"showLegend": true,"displayMode": "table","placement": "bottom","calcs": ["lastNotNull","max"]},
+        "tooltip": {"mode": "multi","sort": "desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum by (job, instance) (rate(cache_consistency_write_overlap_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{job}} / {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "CAS 冲突 · 按实例",
+      "description": "读回填、更新写入或显式 PUT 返回版本冲突。读回填冲突还会计入回填被拒。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 12,"h": 8,"x": 0,"y": 24},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "无样本",
+          "color": {"mode": "palette-classic"},
+          "custom": {
+            "axisLabel": "次/秒",
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 6,
+            "spanNulls": false,
+            "showPoints": "auto",
+            "stacking": {"mode": "none","group": "A"}
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"showLegend": true,"displayMode": "table","placement": "bottom","calcs": ["lastNotNull","max"]},
+        "tooltip": {"mode": "multi","sort": "desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum by (job, instance) (rate(cache_consistency_cas_conflict_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{job}} / {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "回填被拒 · 按实例",
+      "description": "读快照中有活跃写入者，或回填 CAS 遭拒。检查回源时延与同键更新频率。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 12,"h": 8,"x": 12,"y": 24},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "无样本",
+          "color": {"mode": "palette-classic"},
+          "custom": {
+            "axisLabel": "次/秒",
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 6,
+            "spanNulls": false,
+            "showPoints": "auto",
+            "stacking": {"mode": "none","group": "A"}
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"showLegend": true,"displayMode": "table","placement": "bottom","calcs": ["lastNotNull","max"]},
+        "tooltip": {"mode": "multi","sort": "desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum by (job, instance) (rate(cache_consistency_fill_rejected_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{job}} / {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "同键加载等待 · 按实例",
+      "description": "当前缓存实例按键协调加载时的等待次数。同一请求可能等待多次，无法据此推算节省的 SQL 次数。",
+      "datasource": {"type": "prometheus","uid": "${prometheus}"},
+      "gridPos": {"w": 12,"h": 8,"x": 0,"y": 32},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "无样本",
+          "color": {"mode": "palette-classic"},
+          "custom": {
+            "axisLabel": "次/秒",
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 6,
+            "spanNulls": false,
+            "showPoints": "auto",
+            "stacking": {"mode": "none","group": "A"}
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"showLegend": true,"displayMode": "table","placement": "bottom","calcs": ["lastNotNull","max"]},
+        "tooltip": {"mode": "multi","sort": "desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus","uid": "${prometheus}"},
+          "editorMode": "code",
+          "expr": "sum by (job, instance) (rate(cache_consistency_load_wait_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{job}} / {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "text",
+      "title": "排查顺序",
+      "gridPos": {"x": 12,"y": 32,"w": 12,"h": 8},
+      "options": {
+        "mode": "markdown",
+        "content": "1. **失效失败有增量**　对照失败实例的日志、Redis 可用性和数据库提交记录，确认是否需要补偿失效。\n2. **重叠与回填被拒同时升高**　排查热点键、写入频率和回源延迟。\n3. **只看到等待增加**　查看查询耗时、缓存空值策略和回填结果。\n\n计数可重叠。请勿相加作为请求总数或事故数。没有样本时请先检查抓取结果。"
+      }
+    }
+  ]
+}

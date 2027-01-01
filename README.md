@@ -5,7 +5,7 @@
 
 A slow reader fetches A. A writer commits B and updates Redis. Can the reader still overwrite B with A? This JetCache extension checks whether the read snapshot is still valid before it writes a value back.
 
-[Benchmark results](docs/benchmark-zh.md) · [MySQL and Redis labs](labs/cache-lab/README.md) · [Illustrated walkthrough in Chinese](docs/stale-fill-zh.md) · [Engineering postmortem and multi-JVM lab (Chinese)](docs/consistency-postmortem-zh.md) · [Protocol and limitations](backend/jetcache-redis-consistency-enhancer/README.md)
+[Consistency contract](docs/consistency-contract-zh.md) · [Micrometer and Grafana](monitoring/README.md) · [Benchmark results](docs/benchmark-zh.md) · [MySQL and Redis labs](labs/cache-lab/README.md) · [Illustrated walkthrough in Chinese](docs/stale-fill-zh.md) · [Engineering postmortem and multi-JVM lab (Chinese)](docs/consistency-postmortem-zh.md) · [Protocol and limitations](backend/jetcache-redis-consistency-enhancer/README.md)
 
 Reproduce the race from the repository root with JDK 17, Maven and Docker. The script creates and removes a disposable Redis instance.
 

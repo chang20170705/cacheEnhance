@@ -114,6 +114,10 @@ public class UserService {
 - 嵌套加载按缓存、键和调用层级隔离。命中与失败不能覆盖外层快照。快照或版本丢失时拒绝回填。写入冲突、写标记超时或更新编码异常时，尝试推进版本并删除缓存。
 - 版本键的生存期应超过最长读写时间。淘汰并重建同号版本会使旧快照无法区分新旧状态。写标记超时应覆盖最长写事务。数据库提交后 Redis 故障或进程退出仍需可靠的补偿机制。
 
+## 监控与验收
+
+可选的 Micrometer 适配器通过唯一的 `MeterRegistry` 输出七个计数器。没有注册表时默认关闭。Spring 可注入自定义 `ConsistencyMetrics`，编程式构造可在构建前调用 `builder.getConfig().setMetrics(...)`。自行提供脚本执行器时，由执行器负责上报清理重试及快照清除的超时令牌数。参阅[指标口径和看板](../../monitoring/README.md)、[一致性保障规范](../../docs/consistency-contract-zh.md)和[性能对照](../../docs/benchmark-zh.md)。
+
 ## 约束
 
 - `@CacheUpdate` 的 `key` 和 `condition` 不能依赖 `#result`，因为写标记必须在业务方法执行前完成。

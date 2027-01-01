@@ -16,7 +16,9 @@ EXPERIMENTS = ROOT / "docs/experiments"
 # A method filter can produce a clean-looking but incomplete class report.
 MINIMUM_CASES = {
     "RedisScriptFailureTransactionTest": 24,
-    "RedisLuaIntegrationTest": 20,
+    "RedisLuaIntegrationTest": 22,
+    "ConsistencyMetricsConfigurationTest": 3,
+    "ConsistencyMetricsTest": 4,
     "SharedLoadIntegrationTest": 11,
     "TransactionReviewTest": 40,
     "ScheduleAuditTest": 1,

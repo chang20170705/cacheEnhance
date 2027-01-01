@@ -1,6 +1,8 @@
 // Modified for CacheEnhance 0.2.0-SNAPSHOT. See LICENSE and NOTICE.
 package com.qingteng.cacheenhance.jetcache.consistency.redis;
 
+import com.qingteng.cacheenhance.jetcache.consistency.metrics.ConsistencyMetrics;
+import com.qingteng.cacheenhance.jetcache.consistency.metrics.ConsistencyMetrics.Event;
 import com.qingteng.cacheenhance.jetcache.redis.JetCacheEnhancerRedisService;
 import com.qingteng.cacheenhance.jetcache.redis.RedisScriptOutput;
 import com.qingteng.cacheenhance.jetcache.redis.lettuce.LettuceJetCacheEnhancerRedisService;
@@ -53,27 +55,27 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
             "redis.replicate_commands();" +
             PREVIOUS_VERSION_TTL +
             "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
-            "redis.call('zremrangebyscore', KEYS[2], 0, '(' .. tostring(now - ARGV[3]));" +
+            "local expired = redis.call('zremrangebyscore', KEYS[2], 0, '(' .. tostring(now - ARGV[3]));" +
             "local c = redis.call('zcard', KEYS[2]);" +
             "if c == 0 then redis.call('del', KEYS[2]); else redis.call('pexpire', KEYS[2], ARGV[4]); end;" +
             "local v = redis.call('get', KEYS[1]);" +
             "if not v then redis.call('set', KEYS[1], '0'); v = '0'; end;" +
             EXTEND_VERSION_TTL +
-            "return {v, c};"
+            "return {v, c, expired};"
     ).getBytes(StandardCharsets.UTF_8);
 
     private static final byte[] BEGIN_WRITE_SCRIPT = (
             "redis.replicate_commands();" +
             PREVIOUS_VERSION_TTL +
             "local t = redis.call('time'); local now = t[1] * 1000 + math.floor(t[2] / 1000);" +
-            "redis.call('zremrangebyscore', KEYS[2], 0, '(' .. tostring(now - ARGV[4]));" +
+            "local expired = redis.call('zremrangebyscore', KEYS[2], 0, '(' .. tostring(now - ARGV[4]));" +
             "local c = redis.call('zcard', KEYS[2]);" +
             // Redis does not roll back a script error. INCR must succeed before we create an owner.
             "redis.call('incr', KEYS[1]);" +
             EXTEND_VERSION_TTL +
             "redis.call('zadd', KEYS[2], now, ARGV[2]);" +
             "redis.call('pexpire', KEYS[2], ARGV[5]);" +
-            "return {redis.call('get', KEYS[1]), c};"
+            "return {redis.call('get', KEYS[1]), c, expired};"
     ).getBytes(StandardCharsets.UTF_8);
 
     private static final byte[] INVALIDATE_SCRIPT = (
@@ -145,13 +147,26 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
     ).getBytes(StandardCharsets.UTF_8);
 
     private final JetCacheEnhancerRedisService redisService;
+    private final ConsistencyMetrics metrics;
 
     public LettuceConsistencyRedisExecutor(Object commands) {
         this(new LettuceJetCacheEnhancerRedisService(commands));
     }
 
     public LettuceConsistencyRedisExecutor(JetCacheEnhancerRedisService redisService) {
+        this(redisService, ConsistencyMetrics.NONE);
+    }
+
+    public LettuceConsistencyRedisExecutor(JetCacheEnhancerRedisService redisService, ConsistencyMetrics metrics) {
         this.redisService = redisService;
+        this.metrics = metrics;
+    }
+
+    private void recordExpired(List<?> values) {
+        // Older or custom transports can still return only the version and owner count.
+        if (values.size() > 2 && values.get(2) instanceof Number) {
+            ConsistencyMetrics.record(metrics, Event.MARKER_EXPIRED, ((Number) values.get(2)).longValue());
+        }
     }
 
     @Override
@@ -183,6 +198,7 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
             throw new IllegalStateException("unexpected readSnapshot result: " + result);
         }
         List<?> values = (List<?>) result;
+        recordExpired(values);
         return new ReadSnapshot(parseLong(values.get(0)), parseLong(values.get(1)) > 0L);
     }
 
@@ -226,6 +242,7 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
                 throw new IllegalStateException("unexpected beginWrite result: " + result);
             }
             List<?> values = (List<?>) result;
+            recordExpired(values);
             return new WriteSnapshot(parseLong(values.get(0)), parseLong(values.get(1)) > 0L);
         } catch (RuntimeException failure) {
             // Redis may have installed our unique token before the response was lost.
@@ -359,6 +376,9 @@ public class LettuceConsistencyRedisExecutor implements ConsistencyRedisExecutor
         } catch (RuntimeException first) {
             if (Thread.currentThread().isInterrupted()) {
                 throw first;
+            }
+            if (script == INVALIDATE_SCRIPT) {
+                ConsistencyMetrics.record(metrics, Event.INVALIDATE_RETRY, 1);
             }
             logger.warn("Retrying Redis {} once after {}", script == END_WRITE_SCRIPT ? "owner release" : "invalidation",
                     first.getClass().getSimpleName());

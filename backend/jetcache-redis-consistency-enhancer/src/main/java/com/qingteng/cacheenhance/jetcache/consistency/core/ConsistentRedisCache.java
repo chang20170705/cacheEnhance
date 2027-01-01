@@ -31,7 +31,7 @@ import java.util.concurrent.TimeUnit;
 public class ConsistentRedisCache<K, V> extends AbstractExternalCache<K, V> {
 
     // Multiple decorators of this cache must coordinate on the same local map.
-    final LocalLoadCoordinator loads = new LocalLoadCoordinator();
+    final LocalLoadCoordinator loads;
     private final ConsistencyRedisCacheConfig<K, V> config;
     private final ConsistencyCacheOperationService<K, V> operationService;
 
@@ -47,6 +47,7 @@ public class ConsistentRedisCache<K, V> extends AbstractExternalCache<K, V> {
             throw new IllegalArgumentException("valueEncoder and valueDecoder are required");
         }
         config.validateConsistencyConfig();
+        this.loads = new LocalLoadCoordinator(config.getMetrics());
         this.operationService = new ConsistencyCacheOperationService<>(this, config, redisExecutor);
     }
 
@@ -185,7 +186,7 @@ public class ConsistentRedisCache<K, V> extends AbstractExternalCache<K, V> {
             return config.getRedisExecutor();
         }
         if (config.getRedisService() != null) {
-            return new LettuceConsistencyRedisExecutor(config.getRedisService());
+            return new LettuceConsistencyRedisExecutor(config.getRedisService(), config.getMetrics());
         }
         if (config.getRedisClient() != null) {
             LettuceConnectionManager manager = config.getConnectionManager();
@@ -193,7 +194,7 @@ public class ConsistentRedisCache<K, V> extends AbstractExternalCache<K, V> {
                 manager = LettuceConnectionManager.defaultManager();
             }
             return new LettuceConsistencyRedisExecutor(
-                    new LettuceJetCacheEnhancerRedisService(manager.commands(config.getRedisClient())));
+                    new LettuceJetCacheEnhancerRedisService(manager.commands(config.getRedisClient())), config.getMetrics());
         }
         throw new IllegalArgumentException("lettuce redisClient is required");
     }
