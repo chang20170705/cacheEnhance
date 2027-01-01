@@ -1,56 +1,154 @@
-# MySQL 和 Redis 都变成了 B，为什么下一个请求又读到了 A？
+# 保存后第一次刷新是 B，第二次又变回 A，旧值是怎么回到 Redis 的？
 
-一条商品详情查询在缓存未命中后查到了旧标题 A。这时运营把标题改成 B，事务提交，Redis 也更新成了 B。等那条旧查询完成回填，新访客看到的却又是 A。
+运营把商品标题从“夏季限定”（A）改成“全年供应”（B）。保存成功，刷新详情页，新标题已经生效。再刷一次，旧标题回来了。
 
-![慢查询最后完成回填，覆盖已提交的新值](https://raw.githubusercontent.com/chang20170705/cacheEnhance/main/docs/images/stale-fill.png)
+假如你此时查 MySQL，看到的是新标题。查 Redis，看到的是旧标题。再翻写接口的日志，事务提交成功，缓存也确实删过。最后一次把旧标题写进 Redis 的，恰好是一个**只读接口**。
 
-我们在两个 Spring Boot 进程里复现了这件事。用原生 JetCache，下一次请求命中 A。换成 CacheEnhance 的 `redis.consistency`，旧请求仍然返回自己查到的 A，下一次请求命中 B。如果写方选择删除缓存，下一次请求会回源一次得到 B。[查看两种隔离级别的完整记录](https://github.com/chang20170705/cacheEnhance/blob/main/docs/results/mysql.csv)
+把三次查询排到同一条时间线上，过程就清楚了。保存之前，有位访客已经查到了 A。保存之后，你的第一次刷新查到 B，填进缓存。那位访客的请求这才完成，把自己早先查到的 A 也填了进去。你的第二次刷新，命中了它。
 
-**只查版本号，为什么还不够？** 假设写入者已经把版本从 10 推到 11，MySQL 事务还没提交。此时读请求拿着版本 11 查到了 A。等事务提交，版本仍可能是 11。我们在读快照里多记录一件事，取快照时有没有正在写的请求。有就放弃这次回填。否则，回填时由 Redis Lua 原子检查版本仍存在且相等，再写入结果。同 JVM 的等待者醒来后也会重新读 Redis，避免直接复用旧查询。
+![R1 先查到 A，写方提交 B，R1 最后把 A 放回 Redis](https://raw.githubusercontent.com/chang20170705/cacheEnhance/main/docs/images/stale-fill.png)
 
-## 这层保护要花多少钱？
+图里写方直接把 B 写进 Redis，同样会被 A 覆盖。测试让查询停一下，是为了固定并发顺序。在线上，数据库读到 A 和 Redis 收到 A 之间，应用还要接收结果、组装对象、序列化、发送命令。只要另一次写赶在这次回填之前完成，就可能遇到这个竞态。延迟再删一次，仍得赌那次查询能赶在第二次删除之前结束。
 
-8 线程、256 字节载荷，三轮本机缓存基准取中位数。下表从原生 JetCache 到增强版，耗时不含 SQL 和 HTTP。
+我们给 JetCache 做了一种远程缓存 `redis.consistency`，项目叫 [CacheEnhance](https://github.com/chang20170705/cacheEnhance)。试验时，两个 Spring Boot 进程共用一个 MySQL 主库和 Redis，把同一个慢请求放到最后才结束。下面是[两种隔离级别下的结果](https://github.com/chang20170705/cacheEnhance/blob/main/docs/results/mysql.csv)。
 
-| 场景 | 操作数/秒 | P99 |
+| 写方用的策略 | 慢读结束后 Redis 的值 | 下一个请求 | 这次查了几次主库 |
+| --- | --- | --- | ---: |
+| 原生 JetCache 更新 B | A | 命中 A | 0 |
+| CacheEnhance 更新 B | B | 命中 B | 0 |
+| CacheEnhance 失效 | 空 | 查到 B | 1 |
+
+三组里，原请求都返回了 A。它在修改前读到了 A，我们允许它把 A 交给当时的调用方。**一旦写事务结束，缓存也处理成功，后来才进来的请求就不该再继承这份旧答案。** 这个约定同时约束 Redis 里留下什么，以及后来的请求最终收到什么。
+
+## 让一次删除也能拦住在途的查询
+
+Facebook 在 [Scaling Memcache at Facebook](https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf#page=4) 中给未命中的客户端发租约令牌。删除缓存也会使相关令牌失效，旧查询拿着令牌回来时，服务端可以拒绝它。[Redis 的客户端缓存](https://redis.io/docs/latest/develop/reference/client-side-caching/#avoiding-race-conditions)遇到过相似的顺序，失效通知可能比旧查询响应先到。文档建议先占位，通知来了就删占位，响应回来发现位置已消失便放弃缓存。
+
+我们也希望**让删除影响那些已经查到、尚未写回的结果**。难的是，Spring 应用既可以删缓存，也可以主动把 B 写进去。SQL 有事务，还可能有两个服务实例同时改这条记录。
+
+每个商品键在 Redis 里除了业务值，还对应一个版本号和一组活跃写入者。缓存命中仍然读一次。未命中时，在查库前用一次 Lua 调用同时记下版本，以及当时有没有更新正在进行。每次 `@CacheUpdate` 在业务方法执行前推进版本，并登记专属令牌。`@CacheInvalidate` 失效时删除值并推进版本，哪怕键本来就是空的。
+
+![两种读写交错，各需要一道保护](https://raw.githubusercontent.com/chang20170705/cacheEnhance/main/docs/images/two-guards.png)
+
+把读请求放到更新的两侧，就能推导出两条规则。
+
+- **读先开始。** 读拿到版本 7，查出 A。更新把版本改成 8，提交并缓存 B。旧读回来时，即使写标记已经清除，7 也对不上 8。Redis 在一段 Lua 里比较版本并决定是否写入，避免比较通过后又插进一次更新。
+- **更新先开始。** 写方已经把版本改成 8，SQL 还没提交。读拿到 8，查出 A。等 B 提交并发布，版本可能仍是 8。只比较数字就会放行。我们保留读请求开始时看到的写标记，这次查询直接放弃回填。
+
+再加一条约束，**拿版本和看标记必须发生在同一刻**。先看到没人写，随后有人登记，再读到 8，就拼出了现实中从未存在过的“版本 8、没人写”。两次单独的 Redis 读取都没出错，组合起来却能把 A 放回缓存。
+
+把读拆成取快照、查库、回填，把更新拆成登记、提交、处理缓存。每个请求内部的三步保持有序，交错执行。一次读和一次更新有 20 种排法，再加一个更新就有 1,680 种。我们用内存变量模拟最后提交值，让独立模型和真实 Redis 脚本逐条对照。初始缓存为空、元数据有效、更新成功提交时，这组实验没有留下旧值。在模型里关掉读开始时的写标记检查，20 种顺序里立刻有 1 种出错。只跑规模更大的 1,680 种，反倒查不出这个错误。[完整推导及复跑方法](https://github.com/chang20170705/cacheEnhance/blob/main/docs/stale-fill-zh.md#把读写顺序逐条跑一遍)
+
+## 两个人都保存成功，Redis 该保留谁的标题？
+
+W1 先进入更新方法，登记版本 8，准备写 B。W2 后进入，登记版本 9，先提交 C。随后 W1 才执行 SQL，最后提交 B。选版本最大的 C，就把数据库的最后一次提交弄丢了。
+
+![Redis 登记顺序和数据库提交顺序不一致，冲突时失效](https://raw.githubusercontent.com/chang20170705/cacheEnhance/main/docs/images/reverse-commit.png)
+
+我们把版本当作“期间发生过变化”的证据。W2 开始时见过 W1，记住这次重叠，收尾时只移除自己的令牌，删除业务值，版本升到 10。W1 预期的是 8，回来看到 10，也执行失效，版本到 11。下一次读回源一次，由主库决定最终是 B。单独一次没有竞争的正常更新，仍然可以直接留下 B。
+
+把顺序再换一下，让 B 先提交，C 后提交，B 最晚操作缓存。在[真实 InnoDB 行锁实验](https://github.com/chang20170705/cacheEnhance/blob/main/docs/results/mysql.csv)里，两种隔离级别都观察到了等待，最后主库为 C，Redis 为空，活跃令牌为零，下次只查一次库得到 C。写得越密集，这笔额外回源的成本就越值得算清楚。
+
+## 让缓存跟随事务的实际结果
+
+我们建议缓存切面先进入、最后退出。示例把方法缓存的切面顺序设为 0，事务切面设为 100，读写都通过 Spring 代理。它可以在执行 SQL 前登记写入，并等内部事务结束再处理结果。实际接入 Spring 后，最麻烦的两个例子恰好方向相反。
+
+**方法返回了 B，数据库却留着 A。** 写方法更新完调用 `setRollbackOnly()`，随后正常返回 B。拿着版本和令牌去写 Redis，两个检查都能通过，可 B 根本没提交。组件在 Spring 确定事务传播方式后登记完成回调。确认回滚，更新路径只清理自己的令牌，原来的 A 继续可用。
+
+**接口抛了异常，数据库却已经是 B。** SQL 成功后抛出 `IOException`，按本次测试使用的 [Spring 默认回滚规则](https://docs.spring.io/spring-framework/docs/5.3.23/javadoc-api/org/springframework/transaction/annotation/Transactional.html)，事务可以提交。还有一种更直接的情况，提交完成后，`afterCommit` 里的回调才抛错。只在正常返回时删除，会让旧 A 一直命中。
+
+因此，`@CacheInvalidate` 只要能从稳定入参算出键且满足条件，异常退出也尝试删除并推进版本，原异常照常传出。`@CacheUpdate` 已提交却没能正常发布时，也尝试让原键失效。确认回滚后，更新路径只清自己的令牌。异常失效路径多删一次正确值，通常就要多查一次库。若校验失败很频繁，这条路径也能反复清掉热点缓存，最好把能提前做的校验放到写方法外面。
+
+**最容易写错的是删除时机。** 内层方法加入外层事务，插入商品后抛错，外层捕获异常准备继续提交。假如此时就把“商品不存在”删掉，另一个请求会拿着删除后的新版本，查到尚未提交的 0 行，重新缓存“不存在”。所以组件等外层事务完成再执行这次失效。若内层用 `REQUIRES_NEW` 已独立提交，还要及时处理内层的变更，外层回滚也撤不掉它。
+
+反过来，若读请求进入增强加载代理时就带着事务，它可能看到自己的未提交修改，或看见早先的数据库快照。组件让这类加载直接按事务视图查库，跳过共享命中、等待和回填。这样能把事务里的临时结果留在事务里。[完整事务分支与实测](https://github.com/chang20170705/cacheEnhance/blob/main/docs/stale-fill-zh.md#让缓存跟随实际提交结果)
+
+## 删掉了 A，等待线程却从内存里把它拿回来了
+
+我们起初以为，异常时多删一次，最多多一次回源。一次并发实验改变了这个判断。
+
+R1 在同一 JVM 里查到了 A，尚未返回。写方提交 B，缓存也变成 B。紧接着另一次写在校验时失败，异常失效把 B 删了。此时才来的 R2 没命中，发现同一个键正在加载，于是等待 R1。
+
+R1 试图回填 A，Lua 正确拒绝。Redis 从头到尾没再出现 A。**R2 却返回了 A。** 原先的防击穿逻辑把 R1 的查询结果直接交给了等待者。这条路径完全绕开了 Redis。
+
+我们保留同键互斥，但等待者只收到“加载结束”的信号。它醒来先读 Redis，仍为空才重新竞争。拿到资格再读一次，确认期间没有其他人填好，才由它去查主库。于是 R1 返回 A，R2 回源 B，R3 直接命中 B。
+
+普通失效和异常失效各复测五轮，修复后十次 R2 都拿到了 B。另一组无并发写、结果可缓存的实验中，同一个缓存实例上 40 轮各 24 个并发请求，只执行了 40 次加载。多个 JVM 共享 Redis 上的版本，各自在本地协调，允许各查一次库。未缓存的 `null` 或连续失效仍可能引发多次串行查询。[跨进程对照记录](https://github.com/chang20170705/cacheEnhance/blob/main/docs/consistency-postmortem-zh.md)
+
+## 同一段 Lua 没出错，Java 却把主动写当成回填
+
+有一次，加载器拿着版本 10 查到了 A。返回前，业务代码显式 `PUT` 了 B，随后加载器把 A 交给框架回填。最终 Redis 里竟然是 A。
+
+我们记录两次脚本调用才看到原因。原来 Java 看见当前线程处在加载过程中，就把两次写都交给了“读回填”分支。这个分支只核对版本，成功写值后不会推进版本。写 B 时是 10，写 A 时还是 10。两次脚本完全串行，也都能成功。
+
+现在组件区分“正在执行业务加载器”和“框架正在收尾”。主动写 B 先取得新版本 11，旧 A 仍带着 10，自然会被拒绝。同样的保护还要覆盖公开 Builder 构建的加载入口，防止换个 API 就丢了读快照。
+
+即使两个版本都对，批量更新也可能把标题写反。以商品 41 和 42 为例。批量方法改变了入参数组的顺序，返回值还按原顺序排列。框架组成键值对之前，我们逐项比较写入前后的物理键，发现顺序变化就放弃这批结果，按原键失效。只比两个键的集合，发现不了这次调换。[调用链和对照实验](https://github.com/chang20170705/cacheEnhance/blob/main/docs/stale-fill-zh.md#让每个入口都认得这次写入)
+
+假如业务手工查到了 A，等别人提交 B 后才把 A 当作一次全新的主动写，组件也判断不出 A 的来源。需要保护的查询要交给增强加载入口。
+
+## Redis 换个键名、等一次超时，原来的推理还成立吗？
+
+**先看键名。** 在 [Redis Cluster](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/) 中，同一段脚本用到的业务值、版本和写标记要在同一槽。给普通键套上花括号，再给已有标签的键加前缀，看似合理，`x` 和 `{x}` 却都会得到 `__jc_ver__:{x}`。改商品 X，另一个键的正常回填也可能被拒。我们为整键标签做转义，为空标签等特殊键另选同槽标签并保留原键字节。验证时只删 `x`，让 `{x}` 正常回填。两边一起删反倒看不出串用版本的问题。
+
+**再看过期。** 旧读记住版本 7。若版本键被提前淘汰，又从头增长到 7，这次比较就区分不了两段历史。组件拒绝对缺失版本回填，并避免短时写入在登记时缩短已有的长期版本。部署时仍要给在途请求留出时间和内存，覆盖行锁等待、停顿和事务回调。单节点集群模式下的同槽实验不能证明迁槽或故障切换后版本不会倒退。
+
+**再让客户端超时。** 客户端无法仅凭超时异常判断 Redis 有没有执行命令。开始写入前先在客户端生成专属令牌，登记出错就停止这次业务调用，尝试只清自己的令牌。已经提交的更新若无法确认缓存写入结果，改走带版本的失效。默认执行器对失效和令牌清理各最多补试一次，不重放业务方法和写入 CAS。
+
+[真实连接实验](https://github.com/chang20170705/cacheEnhance/blob/main/docs/benchmark-zh.md)里，我们让 Redis 暂停处理 900 毫秒，客户端 700 毫秒超时。补试后版本从 1 变成了 3。两次失效都生效了，期间别人刚填好的正确值也可能被第二次删掉。另一轮直接断开连接，重连后能重新填入 B。
+
+**Lua 报错也得查实际状态。** 我们在失效脚本的测试副本里，刚删掉值、还没递增版本就触发报错。此时键是空的，版本却还是 1。清理补试把版本推到 2 后，再让拿着 1 的旧读回填，才确认它被拒绝。光检查键已删除，这个测试在补试前就会通过。[故障注入记录](https://github.com/chang20170705/cacheEnhance/blob/main/docs/verification-zh.md)
+
+还有一种故障，连补试机会都没有。我们让写进程在 MySQL 提交 B 后、发出失效之前退出。**下一读命中 A，查库零次。** 进程可能连失败指标都来不及记。如果这段窗口也要覆盖，业务可以在同一个数据库事务内持久记录待失效的键，由独立任务重放带版本的失效，并在恢复前让关键读取走主库。当前组件没有内建这条持久补偿链路。
+
+## 让写方等一等，也能保护保存后的读取
+
+我们把开头那次“保存后刷两遍”放进同一套实验。先确认顺序读取确实省了 SQL，再让 R1 查到 A。若写方能先完成失效，就发起第一次刷新 R2，给它最多 500 毫秒，再放行 R1。等旧请求和写方都结束，发起第二次刷新 R3。写方若本来就要等 R1，我们另测它等的锁及完成后的两次读。
+
+按项目自己的[分级规约](https://github.com/chang20170705/cacheEnhance/blob/main/docs/capabilities-zh.md)，0 级检查正常命中与写入。1 级多放进一个迟到的读，2 级让方法返回和事务结果分开，3 级让不同进程的提交和缓存处理顺序相反。4 级要求写进程消失后也能自动恢复。每升一级，都能写出一个前一级测试看不见的反例。
+
+| 被测配置 | 本次能确认的结果 |
+| --- | --- |
+| Spring Data Redis、Redisson Spring Cache、JetCache、Caffeine、Ehcache 普通加载 | 0 级。都出现过第一次 B、第二次 A |
+| 原生 JetCache 加防击穿、Redisson 同步加载 | 0 级。两次都是 A |
+| Spring Data Redis 同步加载并启用加锁写入器 | 2.7.5 组为 0 级。3.5.13 组在同 JVM 和双 JVM 通过 1 级 |
+| Caffeine、Ehcache 本地同步加载 | 1 级。限本次版本、同一 JVM 内的同一缓存实例 |
+| CacheEnhance 加防击穿 | 两次都是 B。Spring 5 和 Spring 6 均通过 0 至 3 级，4 级有上述崩溃反例 |
+
+本次[横向实验](https://github.com/chang20170705/cacheEnhance/blob/main/docs/provider-comparison-zh.md)含 15 种配置，两套 Spring 环境、两种 MySQL 隔离级别、每种时序三轮，共 1,392 条记录。它评价具体版本、入口和时序。对照项目各自有不同的使用约定，结果不能外推到所有配置。例如 Caffeine 的接口没有承诺对加载中空键的失效行为，版本升级后仍需复测。
+
+[锁等待补验](https://github.com/chang20170705/cacheEnhance/blob/main/docs/level-one-zh.md)给了我们另一个可行的选择。让写方等旧回填完毕，再更新或删除，保存成功后的读取也可以正确。但等待期间主库可能已经是 B，读者仍看到 A。Redis 加锁组里，读商品 X，改同一缓存区域的另一个商品 Y，320 次异键写入都出现等待。对这几组再加上提交后回调抛错，仍然能留下旧值。互斥解决了先后顺序，事务结果还得单独处理。
+
+## 决定接入前，先算最热那一个键
+
+8 线程、256 字节业务值，三轮本机实验取中位数。耗时只覆盖缓存路径，不含 SQL 和 HTTP。
+
+| 场景 | 原生 JetCache → 增强版，操作数/秒 | P99 |
 | --- | ---: | ---: |
 | 128 个键，1% 写 | 6,011 → 5,736 | 3.85 → 4.96 ms |
 | 单个热点键，10% 写 | 4,060 → 2,693 | 5.34 → 10.77 ms |
 
-100 万个业务键、键长 24 字节时，版本键让 Redis 静态占用增加了约 107.6 MiB。双 JVM 的 210 分钟[独立测试](https://github.com/chang20170705/cacheEnhance/blob/main/docs/results/soak-210m.csv)已通过，完成 38,205 轮。尚无完整的 24 小时结果。[复现条件与原始数据](https://github.com/chang20170705/cacheEnhance/blob/main/docs/benchmark-zh.md)
+100 万个业务键，键长 24 字节，额外的版本键约占 107.6 MiB。[完整基准](https://github.com/chang20170705/cacheEnhance/blob/main/docs/benchmark-zh.md)还记录了等待者重读的延迟。双 JVM 的 [210 分钟独立测试](https://github.com/chang20170705/cacheEnhance/blob/main/docs/results/soak-210m.csv)完成 38,205 轮，尚无完整的 24 小时结果。
 
-建议先选更新后会立刻回看的用户资料、读多写少的商品描述。各实例从可信主库回源，共享 Redis 单键协议，所有写入口都要参与，让 Spring 缓存切面包围事务切面。上线前可用 [Grafana 看板](https://github.com/chang20170705/cacheEnhance/blob/main/monitoring/README.md)对照回填拒绝、失效失败和业务侧的实际 SQL 次数。
+假设查一份商品详情要 50 毫秒，库存每 20 毫秒变一次，每次都让整份详情失效。一次回源还没结束，版本可能已变了两次。这次放弃回填，下次又得查库。我们的建议是把标题、描述和库存拆开，先在更新后会立即回看的资料页、改动较少的商品详情上试用。核价、扣库存走权威事务路径。
 
-还有一个重要边界。我们在 MySQL 提交 B 后、失效前终止写进程，下一次请求仍然命中 A。进程来不及发送命令，重试也无从发生。这段窗口需要业务侧可靠补偿。核价、扣库存等关键决策应直接走权威事务路径。
+试点前，沿一个商品 ID 找齐后台、批任务和其他服务的写入口，确保都用同一个物理键、同一套协议，回源走可信主库。读到延迟从库的 A 时，Redis 上的版本可能从头到尾都正确。上线后把[回填拒绝、并发更新、失效失败](https://github.com/chang20170705/cacheEnhance/blob/main/monitoring/README.md)与真实 SQL 次数和 P99 放在一起看，再决定是否推广到下一组键。
 
-## 怎么判断一套缓存能保证到哪一步？
+## 让自己的服务也跑一次旧请求最后返回的实验
 
-每升一级，我们都拿掉一个容易误判的假设。0 级先数回源次数，防止一套每次都查主库的代码也拿到“全对”。1 级让最先查到旧值的请求最后回填。2 级再把业务方法的返回和事务结果拆开看。比如回滚时留下 A 是对的，提交 B 之后回调才报错，继续命中 A 就错了。
+准备 JDK 17、Maven 3.9、Python 3 和本地 Docker。在 [CacheEnhance 项目](https://github.com/chang20170705/cacheEnhance)根目录运行 `python3 scripts/demo.py`。独立 Spring Boot 示例会加载新打包的组件，连真实 Redis 和内存 H2，输出两行结果。
 
-3 级要解决两个实例都提交成功的问题。让 B 先提交、C 后提交，再故意让 B 最晚更新缓存。CacheEnhance 此时让 Redis 留空，下一次查询从主库读到 C。少一次命中，避免把先提交的 B 当作最新值。4 级还要覆盖写进程根本没机会做缓存处理的情况，当前组件尚不能自动恢复。
+```text
+DEMO reader=A db=B redis=B next=B
+DEMO counters=7 cas.conflict=1 fill.rejected=1
+```
 
-执行 `python3 scripts/verify.py --capabilities`，或追加 `--stack spring6` 切换版本，可以验证这套项目分级的 0 到 3 级，并看到第 4 级的崩溃反例。[验收规约和判定表](https://github.com/chang20170705/cacheEnhance/blob/main/docs/capabilities-zh.md)列出了每一步该检查什么。
+第一行要连着看。原请求拿到 A，提交后主库和缓存都是 B，下次直接命中 B。示例在发起下一次查询之前就检查 Redis，如果下一次还要查库，测试也会失败。第二行里的冲突和回填拒绝来自同一次旧读。
 
-## 同样一次保存，为什么刷新两次看到的标题不同？
+想进一步验证，运行 `python3 scripts/verify.py --capabilities`，或追加 `--stack spring6`。除了正向用例，我们还分别拿掉 18 处保护，要求指定测试因预期的错误失败。[变异记录](https://github.com/chang20170705/cacheEnhance/blob/main/docs/results/mutations-spring6.csv)中，恢复共享旧结果会让五轮等待者都读到 A，粗暴地禁止所有回填也会被抓到。
 
-我们用 Spring Data Redis、Redisson Spring Cache、JetCache、Caffeine 和 Ehcache 的 14 种接入配置，加上 CacheEnhance，在 Spring 5 和 Spring 6 环境各跑一次完整对照。每种时序都在两种 MySQL 隔离级别下各重复三轮，共 1,392 条记录。
+[从 Spring Boot 示例接入](https://github.com/chang20170705/cacheEnhance/blob/main/examples/spring-boot-demo/README_zh.md) · [阅读算法、时序与工程细节](https://github.com/chang20170705/cacheEnhance/blob/main/docs/stale-fill-zh.md) · [核对单键保障范围](https://github.com/chang20170705/cacheEnhance/blob/main/docs/consistency-contract-zh.md)
 
-让 R1 先查到 A，暂缓回填。写方提交 B 并完成失效后，用户第一次刷新得到 B。等 R1 结束，第二次刷新却命中了 A。五个项目的普通加载配置都复现了这个顺序。如果只验收“保存后立刻读到了 B”，就会漏掉这类问题。
+CacheEnhance 从 `0.2.0-SNAPSHOT` 起采用[源码可见许可](https://github.com/chang20170705/cacheEnhance/blob/main/LICENSE)，限制将受许可约束的内容交给 Claude 解析。
 
-| 测试配置 | 依照项目分级能确认什么 |
-| --- | --- |
-| 五个项目的普通加载 | 0 级。顺序读写正确，慢读可将旧值填回来 |
-| 原生 JetCache 加防击穿、Redisson 开同步加载 | 0 级。上述两次刷新甚至都读到 A |
-| Spring Data Redis 同步加载并启用加锁写入器 | 2.7.5 组为 0 级。3.5.13 组通过 1 级，同 JVM 与双 JVM 均观测到写方等锁 |
-| Caffeine、Ehcache 本地同步加载 | 本次实测版本在同一 JVM、同一缓存实例下达到 1 级 |
-| CacheEnhance 加防击穿 | 两次都读到 B。Spring 5、Spring 6 均通过 3 级完整验收，尚未支持 4 级 |
-
-**等一等也能保护保存后的读取。** 我们用[补验](https://github.com/chang20170705/cacheEnhance/blob/main/docs/level-one-zh.md)确认了锁的范围。写方等旧回填完成，再更新或删除。同一组实验里，主库已提交、写方法还没返回时进入的请求仍可能读到 A。写方完成后才发起的两次读取都得到了 B。Redis 加锁组还有一个成本，同一缓存区域里改另一个商品也可能要等。
-
-这几组在提交后回调抛错的 2 级用例里仍留下了旧值。等级只评价被测版本和入口。Caffeine 对加载中空键的失效语义没有给出接口保证，升级时需要复测。
-
-[查看逐配置结果、原始 CSV 和复跑命令](https://github.com/chang20170705/cacheEnhance/blob/main/docs/provider-comparison-zh.md)
-
-[Spring Boot 示例](https://github.com/chang20170705/cacheEnhance/blob/main/examples/spring-boot-demo/README_zh.md) · [算法与反例图解](https://github.com/chang20170705/cacheEnhance/blob/main/docs/stale-fill-zh.md) · [一致性保障规范](https://github.com/chang20170705/cacheEnhance/blob/main/docs/consistency-contract-zh.md)
-
-[CacheEnhance 项目仓库](https://github.com/chang20170705/cacheEnhance)采用[源码可见许可](https://github.com/chang20170705/cacheEnhance/blob/main/LICENSE)，限制将受许可约束的内容交给 Claude 解析。
+**项目地址**　[github.com/chang20170705/cacheEnhance](https://github.com/chang20170705/cacheEnhance)

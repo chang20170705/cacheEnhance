@@ -3,7 +3,9 @@
 
 [English](README.md) · **源码可见，限制 Claude 解析** · [许可范围](LICENSE)
 
-数据库和 Redis 都已经写入 B，一个先读到 A 的慢请求却把 Redis 改回了 A。这个组件给 JetCache 的回填增加一次版本检查，阻止这个旧值继续影响后来的请求。
+数据库和 Redis 都已经写入 B，一个先读到 A 的慢请求却把 Redis 改回了 A。CacheEnhance 把查库前的版本和活跃写标记、Spring 事务的实际结果、等待者醒来后的重读结合起来，在写事务和缓存处理成功完成后，阻止旧查询继续影响新请求。
+
+**[保存后第一次刷新是 B，第二次又变回 A，旧值是怎么回到 Redis 的？](docs/launch-zh.md)** 从一次商品改名开始，复现慢读覆盖、反序提交和 Redis 超时，看看每一步怎么修、代价多大、哪些故障还要业务补偿。
 
 [一致性保障规范](docs/consistency-contract-zh.md) · [监控和 Grafana](monitoring/README.md) · [性能实测](docs/benchmark-zh.md) · [MySQL 多实例与稳定性实验](labs/cache-lab/README.md) · [图解与实验](docs/stale-fill-zh.md) · [技术复盘与多 JVM 实验](docs/consistency-postmortem-zh.md) · [事务和并发边界](backend/jetcache-redis-consistency-enhancer/README.md)
 
@@ -105,7 +107,7 @@ Redis 通用基础能力。
 python3 scripts/demo.py
 ```
 
-预期输出 `DEMO reader=A db=B redis=B next=B`。示例加载本次打包的 JAR，并检查七个 Prometheus 样本。详见[独立 Spring Boot 示例](examples/spring-boot-demo/README_zh.md)、[候选包与发布流程](docs/publishing-zh.md)和[技术短文](docs/launch-zh.md)。
+预期输出 `DEMO reader=A db=B redis=B next=B`。示例加载本次打包的 JAR，并检查七个 Prometheus 样本。详见[独立 Spring Boot 示例](examples/spring-boot-demo/README_zh.md)、[候选包与发布流程](docs/publishing-zh.md)和[算法与工程图解](docs/stale-fill-zh.md)。
 
 ### Maven 依赖
 

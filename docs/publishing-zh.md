@@ -34,4 +34,4 @@ python3 scripts/distribution.py
 
 ## 推广顺序
 
-先用[两进程实验](benchmark-zh.md)说明问题与代价，再提供[独立示例](../examples/spring-boot-demo/README_zh.md)让读者复现。技术社区可以使用[短稿](launch-zh.md)或[算法长文](stale-fill-zh.md)。试点优先选择可信主库、写入可控、旧值反馈明确的单键场景。对照上线前后的命中率、回源量、P99、Redis 内存和[冲突及失效指标](../monitoring/README.md)。不要把冲突计数解释成避免的线上故障次数。
+先用[两进程实验](benchmark-zh.md)说明问题与代价，再提供[独立示例](../examples/spring-boot-demo/README_zh.md)让读者复现。面向技术社区的[推广文章](launch-zh.md)用商品改名串起并发、事务和 Redis 故障，图片和链接使用 GitHub 绝对地址。[图解长文](stale-fill-zh.md)保留时序推导、实现取舍、回归测试与实测数据，适合进一步核对。试点优先选择可信主库、写入可控、旧值反馈明确的单键场景。对照上线前后的命中率、回源量、P99、Redis 内存和[冲突及失效指标](../monitoring/README.md)。不要把冲突计数解释成避免的线上故障次数。

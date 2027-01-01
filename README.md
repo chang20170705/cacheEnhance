@@ -3,7 +3,7 @@
 
 [简体中文](README_zh.md) · **Source available, Claude processing restricted** · [License scope](LICENSE)
 
-A slow reader fetches A. A writer commits B and updates Redis. Can the reader still overwrite B with A? This JetCache extension checks whether the read snapshot is still valid before it writes a value back.
+A slow reader fetches A. A writer commits B and updates Redis. Can the reader still overwrite B with A? CacheEnhance checks the read snapshot against Redis, tracks Spring transaction outcomes, and makes waiting readers check the cache again. [Read the engineering story in Chinese](docs/launch-zh.md), from a late cache fill to concurrent commits and Redis timeouts.
 
 [Consistency contract](docs/consistency-contract-zh.md) · [Micrometer and Grafana](monitoring/README.md) · [Benchmark results](docs/benchmark-zh.md) · [MySQL and Redis labs](labs/cache-lab/README.md) · [Illustrated walkthrough in Chinese](docs/stale-fill-zh.md) · [Engineering postmortem and multi-JVM lab (Chinese)](docs/consistency-postmortem-zh.md) · [Protocol and limitations](backend/jetcache-redis-consistency-enhancer/README.md)
 
