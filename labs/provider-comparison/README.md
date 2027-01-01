@@ -45,6 +45,27 @@ python3 -m unittest discover -s scripts -p 'test_compare*.py'
 
 同键同步可能让慢读和写入互相等待。W 发出提交信号后，测试线程核实主库为 B，再等 W 最多 1.5 秒。若未结束，只有 JVM 线程信息确认 W 在等待 R1 持有的锁，才记为 `blocked_on_reader`。如果线程栈正处于 Spring Redis 的 `DefaultRedisCacheWriter.checkAndPotentiallyWaitUntilUnlocked`，记为 `redis_lock_wait`。它只证明当时正在等待 Redis 锁，无法用它判断锁的持有者。未取得以上证据时记录 `writer_pending`。这些情况都释放 R1、等待 W 并检查最终结果。没有写方已结束且 R1 仍暂停的窗口时，不启动插入的 R2。
 
+## 单独验证同步加载的 1 级能力
+
+[LevelOneTest](src/test/java/com/qingteng/cacheenhance/compare/LevelOneTest.java) 复用 Spring 适配器，另起独立数据库与 Redis。两种隔离级别各跑 10 轮的命令如下。
+
+```sh
+python3 scripts/level_one.py --stack spring5 --rounds 10
+python3 scripts/level_one.py --stack spring6 --rounds 10
+python3 scripts/level_one.py --check docs/results/level-one/spring5
+python3 scripts/level_one.py --check docs/results/level-one/spring6
+python3 scripts/level_one.py --check docs/results/level-one/repeat/spring5
+python3 scripts/level_one.py --check docs/results/level-one/repeat/spring6
+```
+
+`level-one.csv` 的前七列唯一标识一条记录。除组件、隔离级别、轮次外，`topology` 标明同 JVM 或双 JVM，`operation` 区分更新与失效，`key_scope` 区分同键与同缓存区域不同键，`waiter` 表示是否插入 R2。异键实验先预热被写的键，另用冷键慢读。
+
+- `ordering` 必须有写方完成、等待 R1 持有的 JVM 锁、或等待真实 Redis 锁的证据。等待超时直接失败。
+- `r2_phase` 记录发起时间。写方已完成时为 `after_t2`，此时必须读到 B 才能判为一致。写方仍在等时为 `before_t2`，允许 A 或 B。`r2_evidence` 记录放行 R1 前 R2 已返回或观测到的等待原因。无 R2 时两列及 `r2` 均为 `-`。
+- 写方先完成时，`after_writer` 在放行 R1 之前读取。写方等待时，先放行 R1，等 R1 与写方都返回后直接查缓存，此时 R2 可能已经重新加载。随后等全部参与者结束，检查 `after_race`、两次全新查询及回源数。
+
+[补验脚本](../../scripts/level_one.py)要求本轮锁证据、结果和正反对照都满足预期才会成功。CI 在两套环境各跑 2 轮。复核历史记录、重新实测、给实现定级是三个不同步骤。具体范围见[锁验证报告](../../docs/level-one-zh.md)。
+
 ## 证据与退出码
 
 [脚本](../../scripts/compare.py)核对本轮 Surefire 标识、无跳过、实际 JAR 和服务版本、场景全集及重复记录。共用的判定函数不读取组件名称。命令成功且 `state=completed` 表示采集完成，允许观测到旧值。进程启动失败、证据缺失、未完成或基础设施异常都不能给出等级。

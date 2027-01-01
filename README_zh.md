@@ -7,9 +7,9 @@
 
 [一致性保障规范](docs/consistency-contract-zh.md) · [监控和 Grafana](monitoring/README.md) · [性能实测](docs/benchmark-zh.md) · [MySQL 多实例与稳定性实验](labs/cache-lab/README.md) · [图解与实验](docs/stale-fill-zh.md) · [技术复盘与多 JVM 实验](docs/consistency-postmortem-zh.md) · [事务和并发边界](backend/jetcache-redis-consistency-enhancer/README.md)
 
-**缓存一致性分几级？** [分级与自动化验收](docs/capabilities-zh.md)按顺序读写、慢读隔离、事务结果、多实例并发写、崩溃后自动恢复定义 0 到 4 级。运行 `python3 scripts/verify.py --capabilities` 验证 0 到 3 级。前提是读取可信主库且写方成功完成缓存处理。提交后进程崩溃仍需业务补偿。
+**缓存一致性分几级？** [分级与自动化验收](docs/capabilities-zh.md)按顺序读写、慢读隔离、事务结果、多实例并发写、崩溃后自动恢复定义 0 到 4 级。[Spring 5](docs/results/capabilities.json) 与 [Spring 6](docs/results/capabilities-spring6.json) 已分别通过 0 到 3 级。运行 `python3 scripts/verify.py --capabilities` 验证基线，追加 `--stack spring6` 验证 Spring 6。前提是读取可信主库且写方成功完成缓存处理。提交后进程崩溃仍需业务补偿。
 
-**为什么第一次刷新看到 B，第二次又看到 A？** [15 种配置的实测对照](docs/provider-comparison-zh.md)覆盖 Spring Data Redis、Redisson、JetCache、Caffeine、Ehcache 和 CacheEnhance，附两套依赖版本、逐行数据和[复跑命令](labs/provider-comparison/README.md)。
+**为什么第一次刷新看到 B，第二次又看到 A？** [15 种配置的实测对照](docs/provider-comparison-zh.md)覆盖 Spring Data Redis、Redisson、JetCache、Caffeine、Ehcache 和 CacheEnhance，附[1 级锁验证](docs/level-one-zh.md)、两套依赖版本、逐行数据和[复跑命令](labs/provider-comparison/README.md)。
 
 在仓库根目录用 JDK 17、Maven 和 Docker 运行对照实验。脚本创建临时 Redis，退出时自动清理。
 

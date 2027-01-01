@@ -11,6 +11,8 @@ import uuid
 import xml.etree.ElementTree as ET
 from typing import NamedTuple, Tuple
 
+from stacks import check_runtime, maven_args
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "src/main/java/com/qingteng/cacheenhance/jetcache"
 BASE = f"backend/jetcache-redis-consistency-enhancer/{SOURCE}/consistency"
@@ -116,7 +118,7 @@ def mutate(root, variant):
     path.write_text(source, encoding="utf-8")
 
 
-def cases_for(root, variant, run_id, *, baseline=False):
+def cases_for(root, variant, run_id, stack, *, baseline=False):
     cls, method = variant.test.split("#")
     reports = list(root.glob(f"backend/*/target/surefire-reports/TEST-*.{cls}.xml"))
     if len(reports) != 1:
@@ -125,6 +127,8 @@ def cases_for(root, variant, run_id, *, baseline=False):
     marker = suite.find("./properties/property[@name='cacheEnhance.verificationId']")
     if marker is None or marker.get("value") != run_id:
         raise ValueError("Missing run ID or stale report")
+    extra = ["spring-data-redis"] if "jetcache-cached-auto-refresh" in reports[0].parts else []
+    check_runtime(suite, stack, *extra)
     tests = suite.findall("testcase")
     if (not suite.get("name", "").endswith("." + cls) or len(tests) != int(suite.get("tests", "-1"))
             or int(suite.get("errors", "-1")) or int(suite.get("skipped", "-1"))
@@ -142,8 +146,8 @@ def cases_for(root, variant, run_id, *, baseline=False):
     return cases
 
 
-def classify(variant, baseline, root, run_id, exit_code):
-    cases = cases_for(root, variant, run_id)
+def classify(variant, baseline, root, run_id, exit_code, stack):
+    cases = cases_for(root, variant, run_id, stack)
     if sorted(c.get("name") for c in cases) != sorted(c.get("name") for c in baseline):
         raise ValueError("Test invocations differ from baseline")
     failures = [c.find("failure") for c in cases if c.find("failure") is not None]
@@ -157,8 +161,8 @@ def classify(variant, baseline, root, run_id, exit_code):
     return "INCONCLUSIVE", len(cases), len(failures), (messages or [f"Exit code {exit_code}"])[0][:250]
 
 
-def run_one(variant, baseline_id):
-    baseline = cases_for(ROOT, variant, baseline_id, baseline=True)
+def run_one(variant, baseline_id, stack):
+    baseline = cases_for(ROOT, variant, baseline_id, stack, baseline=True)
     with tempfile.TemporaryDirectory(prefix=f"cache-{variant.name}-") as directory:
         root = Path(directory)
         shutil.copytree(ROOT / "backend", root / "backend", ignore=shutil.ignore_patterns("target", ".env*"))
@@ -168,7 +172,7 @@ def run_one(variant, baseline_id):
             shutil.copy2(ROOT / path, root / path)
         mutate(root, variant)
         run_id = uuid.uuid4().hex
-        command = ["./scripts/test-with-redis.sh", "-o", "-Dmaven.compiler.release=8",
+        command = ["./scripts/test-with-redis.sh", "-o", *maven_args(stack),
                    f"-Dtest={variant.test}", "-Dsurefire.failIfNoSpecifiedTests=false",
                    f"-DcacheEnhance.verificationId={run_id}", "-Dsurefire.timeout=120", "clean", "test"]
         env = dict(os.environ)
@@ -187,7 +191,7 @@ def run_one(variant, baseline_id):
                         os.killpg(result.pid, signal.SIGKILL)
                     return "INCONCLUSIVE", 0, 0, "Mutation timed out"
             try:
-                row = classify(variant, baseline, root, run_id, result.returncode)
+                row = classify(variant, baseline, root, run_id, result.returncode, stack)
                 if row[0] == "DETECTED":
                     return row
                 detail = row[-1]
@@ -199,10 +203,10 @@ def run_one(variant, baseline_id):
             return row
 
 
-def run_mutations(baseline_id):
+def run_mutations(baseline_id, stack):
     def check(variant):
         try:
-            row = run_one(variant, baseline_id)
+            row = run_one(variant, baseline_id, stack)
         except (OSError, ValueError, ET.ParseError) as exc:
             row = ("INCONCLUSIVE", 0, 0, str(exc))
         print(f"MUTATION {variant.name} {row[0]} {variant.test} {row[-1][:120]}", flush=True)

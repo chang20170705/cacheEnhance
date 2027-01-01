@@ -1,0 +1,29 @@
+{
+  "run_id": "eca5efa0fe964cc8a2ce24ade5689267",
+  "stack": "spring5",
+  "state": "passed",
+  "rounds": 10,
+  "providers": [
+    "caffeine",
+    "ehcache",
+    "spring-redis-sync",
+    "caffeine-sync",
+    "ehcache-sync"
+  ],
+  "start": "2027-01-01T12:57:48.138380+00:00",
+  "versions": {
+    "redis": "7.4.9",
+    "mysql": "8.4.11",
+    "java": "17.0.20",
+    "spring-core": "5.3.23",
+    "spring-data-redis": "2.7.5",
+    "lettuce-core": "6.1.10.RELEASE",
+    "spring-boot": "2.7.5",
+    "redisson": "3.18.0",
+    "jetcache-core": "2.7.7",
+    "caffeine": "2.9.3",
+    "ehcache": "3.10.8",
+    "mysql-connector-j": "8.0.33"
+  },
+  "end": "2027-01-01T12:59:43.459267+00:00"
+}

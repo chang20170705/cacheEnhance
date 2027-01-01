@@ -22,6 +22,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.cache.RedisCacheConfiguration;
 import org.springframework.data.redis.cache.RedisCacheManager;
 import org.springframework.data.redis.cache.RedisCacheWriter;
+import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -36,6 +37,7 @@ import javax.cache.configuration.MutableConfiguration;
 import javax.cache.expiry.ModifiedExpiryPolicy;
 import javax.sql.DataSource;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.Objects;
@@ -164,6 +166,13 @@ final class SpringAdapter implements Adapter {
 
     @Override public void invalidate(String id, String value, Runnable afterCommit) {
         service.invalidate(id, value, afterCommit);
+    }
+
+    // Probe only. A normal cache get here could itself wait for the current Redis load lock.
+    boolean hasRedisLoadLock() {
+        try (RedisConnection connection = context.getBean(LettuceConnectionFactory.class).getConnection()) {
+            return Boolean.TRUE.equals(connection.keyCommands().exists((CACHE + "~lock").getBytes(StandardCharsets.UTF_8)));
+        }
     }
 
     @Override public String peek(String id) { return cache.get(service.key(id), String.class); }

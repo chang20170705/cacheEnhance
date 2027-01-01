@@ -1,0 +1,19 @@
+case,test,verdict,executions,assertion_failures,detail
+C1,RedisLuaIntegrationTest#casPutReadLoadConflictDoesNotWriteValue,DETECTED,1,1,expected: <VERSION_CONFLICT> but was: <SUCCESS>
+C2,ScheduleAuditTest#oneReaderWithOneOrTwoWriters,DETECTED,1,1,brstBu at t ==> expected: <FAIL> but was: <SUCCESS>
+C3,RedisLuaIntegrationTest#expiredDirectPutDoesNotReplaceOrDeleteExistingValue,DETECTED,1,1,expected: <VERSION_CONFLICT> but was: <SUCCESS>
+C4,DirectPutInLoaderTest#explicitWriteTakesANewVersionAndRejectsTheOlderFill,DETECTED,1,1,expected: <B> but was: <A>
+C5,ScheduleAuditTest#oneReaderWithOneOrTwoWriters,DETECTED,1,1,rstbBu at t ==> expected: <SUCCESS> but was: <FAIL>
+C6,ScheduleAuditTest#oneReaderWithOneOrTwoWriters,DETECTED,1,1,rstbBcCvu at v ==> expected: <FAIL> but was: <SUCCESS>
+C7,MarkerTimeoutReviewTest#expiredOwnerMustNotLetOldReadOverwriteCommittedUpdate,DETECTED,1,1,expected: <2> but was: <1>
+T1,TransactionReviewTest#requiredJoiningOuterTxMustNotPublishRollback,DETECTED,1,1,Ordinary rollback must preserve the original cache entry ==> expected: <A> but was: <null>
+T2,TransactionReviewTest#requiredJoiningOuterTxMustNotPublishRollback,DETECTED,1,1,Rolled-back owner is still active ==> expected: <0> but was: <1>
+T3,TransactionReviewTest#afterRollbackListenerCannotEvictAsIfCommitted,DETECTED,1,1,Only a confirmed commit permits eviction ==> expected: <FAIL> but was: <SUCCESS>
+T4,TransactionReviewTest#checkedFailureWithRollbackForEvictsAndReloadsOriginalValue,DETECTED,1,1,expected: <null> but was: <A>
+L1,SharedLoadIntegrationTest#committedInvalidationDoesNotShareAnOldLoad,DETECTED,5,5,expected: <B> but was: <A>
+R1,RedisCachedAutoRefreshIntegrationTest#refreshNowRemovesAndInvokesCachedProxyMethod,DETECTED,1,1,refreshNow must invoke the loader ==> expected: <2> but was: <1>
+R2,CachedAutoRefreshManagerTest#manualRefreshCallbackMustNotCancelOrWaitForItsOwnCaller,DETECTED,1,1,the caller still has a running load ==> expected: <false> but was: <true>
+F1,RedisScriptFailureTransactionTest#failedBeginStopsBusinessAndReleasesOnlyItsOwner,DETECTED,2,1,Failed beginWrite left its own owner behind ==> expected: <1> but was: <2>
+F2,RedisScriptFailureTransactionTest#repeatedTimeoutsReportFailureEvenIfRedisExecutedTheScript,DETECTED,2,2,Persistent faults must not cause unbounded retries ==> expected: <2> but was: <1>
+F3,RedisLuaIntegrationTest#invalidateRepairsAnActualLuaErrorBetweenDeleteAndIncrement,DETECTED,1,1,"Invalidation must fence the older fill ==> array contents differ at index [0], expected: <50> but was: <49>"
+F4,RedisScriptFailureTransactionTest#directPutReportsTheOriginalFailureWhenBothCleanupAttemptsFail,DETECTED,1,1,Cleanup masked the direct PUT failure ==> expected: <true> but was: <false>

@@ -6,9 +6,11 @@
 
 在仓库根目录分别执行 `python3 scripts/compare.py --stack spring5 --rounds 3` 和 `python3 scripts/compare.py --stack spring6 --rounds 3`。每次启动独立的 MySQL 与 Redis。此命令成功表示证据收集完成，发现旧值会标记为 `counterexample`。请对照[对比报告](provider-comparison-zh.md)和[实验说明](../labs/provider-comparison/README.md)查看每种配置的结果。本项目的完整等级验收另行运行。
 
+补验 1 级的串行化分支时，依次运行 `python3 scripts/level_one.py --stack spring5` 和 `python3 scripts/level_one.py --stack spring6`。除等待和读写结果外，脚本还要求普通对照配置确实出现旧回填。无法证明锁等待、漏掉时序或对照失效都会失败。[判定与结果](level-one-zh.md)
+
 ## 按能力等级验收
 
-运行 `python3 scripts/verify.py --capabilities` 可一并执行双 JVM MySQL 实验、Redis 断连和超时实验、下方全部测试及变异验证。成功时输出带本次运行编号的 JSON，记录必测方法、提交次序、两种事务隔离级别及崩溃边界。详见[五级定义与通过条件](capabilities-zh.md)。CI 在每次 main 推送和拉取请求中运行此命令。
+运行 `python3 scripts/verify.py --capabilities` 可一并执行双 JVM MySQL 实验、Redis 断连和超时实验、下方全部测试及变异验证。成功时输出带本次运行编号的 JSON，记录必测方法、提交次序、两种事务隔离级别及崩溃边界。详见[五级定义与通过条件](capabilities-zh.md)。加 `--stack spring6` 可在 Spring 6 / Boot 3.5 下跑同一套验收。CI 在每次 main 推送和拉取请求中分别运行两套，独立构建并上传结果。[Spring 6 完整样本](results/capabilities-spring6.json)和[变异明细](results/mutations-spring6.csv)可供对照。
 
 ## 单独运行 Redis 与变异测试
 

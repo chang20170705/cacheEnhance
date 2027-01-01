@@ -6,6 +6,8 @@ import sys
 import uuid
 import xml.etree.ElementTree as ET
 
+from stacks import RELEASE, check_runtime, maven_args
+
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "backend"
 MODULE = BACKEND / "jetcache-redis-consistency-enhancer"
@@ -26,7 +28,8 @@ MINIMUM_CASES = {
 }
 
 
-def check_reports(run_id, backend=BACKEND):
+def check_reports(run_id, backend=BACKEND, *, stack="spring5"):
+    versions = {}
     executions = []
     required = dict(MINIMUM_CASES)
     sources = sorted(backend.glob("*/src/test/java/**/*Test.java"))
@@ -44,6 +47,8 @@ def check_reports(run_id, backend=BACKEND):
             raise SystemExit(f"Stale or unidentified Surefire report for {name}")
         if any(int(suite.get(key, "0")) for key in ("errors", "failures", "skipped")):
             raise SystemExit(f"Unsuccessful or skipped tests in {name}")
+        extra = ["spring-data-redis"] if module.name == "jetcache-cached-auto-refresh" else []
+        versions.update(check_runtime(suite, stack, *extra))
         cases = suite.findall("testcase")
         if not cases or len(cases) != int(suite.get("tests", "-1")) or suite.get("name") != name:
             raise SystemExit(f"Empty or inconsistent Surefire report for {name}")
@@ -57,7 +62,7 @@ def check_reports(run_id, backend=BACKEND):
     if required:
         raise SystemExit(f"Missing required test classes: {sorted(required)}")
     print(f"Verified {len(executions)} test executions across {len(sources)} classes, none skipped", flush=True)
-    return executions
+    return executions, versions
 
 
 def run(*command):
@@ -77,6 +82,7 @@ if __name__ == "__main__":
     parser.add_argument("--mutations", action="store_true", help="also check the curated Java and Lua mutations")
     parser.add_argument("--capabilities", action="store_true",
                         help="require levels 0-3, including mutations, MySQL and Redis failure controls")
+    parser.add_argument("--stack", choices=RELEASE, default="spring5")
     args = parser.parse_args()
     run_id = uuid.uuid4().hex
     if args.capabilities:
@@ -85,14 +91,14 @@ if __name__ == "__main__":
         evidence.mkdir(parents=True, exist_ok=False)
         # These probes run Maven clean. Run them before creating the baseline and mutation reports.
         for mode in ("mysql", "transport"):
-            run(sys.executable, ROOT / "scripts/lab.py", mode, "--out", evidence / mode)
-    run("./scripts/test-with-redis.sh", "-Dmaven.compiler.release=8", "-Dcache.case=-1",
+            run(sys.executable, ROOT / "scripts/lab.py", mode, "--out", evidence / mode, "--stack", args.stack)
+    run("./scripts/test-with-redis.sh", *maven_args(args.stack), "-Dcache.case=-1",
         f"-DcacheEnhance.verificationId={run_id}", "clean", "verify")
-    cases = check_reports(run_id)
+    cases, versions = check_reports(run_id, stack=args.stack)
     model = experiment("cache_fill_model.py", MODULE / "target/schedule-audit.csv")
-    probes = experiment("run-cross-jvm.py")
+    probes = experiment("run-cross-jvm.py", "--release", RELEASE[args.stack])
     if args.mutations or args.capabilities:
         from mutations import run_mutations
-        mutations = run_mutations(run_id)
+        mutations = run_mutations(run_id, args.stack)
     if args.capabilities:
-        write_report(evidence, run_id, cases, model, probes, mutations)
+        write_report(evidence, run_id, cases, model, probes, mutations, args.stack, versions)

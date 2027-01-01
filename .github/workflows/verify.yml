@@ -11,6 +11,17 @@ permissions:
 
 jobs:
   redis:
+    name: ${{ matrix.task }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - stack: spring5
+            task: redis
+            suffix: ''
+          - stack: spring6
+            task: redis-spring6
+            suffix: '-spring6'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -25,22 +36,23 @@ jobs:
           cache-dependency-path: |
             backend/**/pom.xml
             labs/**/pom.xml
+            scripts/stacks.py
       - name: Check consistency evidence against negative controls
-        run: python3 -m unittest discover -s scripts -p 'test_capabilities.py'
+        run: python3 -m unittest discover -s scripts -p 'test_capabilities*.py'
       - name: Verify consistency levels 0-3, MySQL, Redis and mutation controls
-        run: python3 scripts/verify.py --capabilities
+        run: python3 scripts/verify.py --capabilities --stack ${{ matrix.stack }}
       - name: Save fresh capability evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cacheenhance-capabilities
+          name: cacheenhance-capabilities${{ matrix.suffix }}
           path: labs/results/
           if-no-files-found: error
       - name: Save mutation results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cacheenhance-mutations
+          name: cacheenhance-mutations${{ matrix.suffix }}
           path: backend/JetCacheEnhancerProject/target/mutations.csv
           if-no-files-found: ignore
 

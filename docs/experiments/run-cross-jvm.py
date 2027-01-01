@@ -1,5 +1,6 @@
 """Run after ./scripts/test-with-redis.sh -Dmaven.compiler.release=8 clean verify."""
 
+import argparse
 import os
 from pathlib import Path
 import re
@@ -69,9 +70,12 @@ def start_cluster(container):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--release", choices=("8", "17"), default="8")
+    args = parser.parse_args()
     cp = classpath()
     with tempfile.TemporaryDirectory(prefix="jetcache-probe-") as work:
-        subprocess.run([jdk("javac"), "--release", "8", "-proc:none", "-cp", cp, "-d", work,
+        subprocess.run([jdk("javac"), "--release", args.release, "-proc:none", "-cp", cp, "-d", work,
                         str(HERE / "CrossProcessProbe.java")], cwd=work, check=True)
         # Both JVMs load this directory first. Keep the probe results visible above Lettuce debug logs.
         (Path(work) / "logback.xml").write_text(

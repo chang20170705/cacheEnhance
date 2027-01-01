@@ -6,6 +6,8 @@ import json
 import os
 import re
 
+from stacks import VERSIONS
+
 # Minimum executions for each named method. Parameterized and repeated tests count individually.
 REQUIRED = {
     0: {
@@ -100,7 +102,20 @@ def check_experiments(model, probes):
             raise ValueError(f"Missing cross-process control: {prefix}")
 
 
-def write_report(directory, run_id, cases, model, probes, mutations):
+def verified_versions(directory, stack, versions):
+    actual = dict(versions)
+    for mode in ("mysql", "transport"):
+        data = json.loads((directory / mode / "runtime.json").read_text(encoding="utf-8"))
+        expected = {k: v for k, v in VERSIONS[stack].items() if k != "spring-data-redis"}
+        if data["stack"] != stack or data["versions"] != expected:
+            raise ValueError(f"{mode} did not run with the expected {stack} dependencies")
+        actual.update(data["versions"])
+    if actual != VERSIONS[stack]:
+        raise ValueError(f"Missing runtime evidence for {stack}")
+    return actual
+
+
+def write_report(directory, run_id, cases, model, probes, mutations, stack, versions):
     """Called only after the same run's clean Maven build, model, JVM probe and mutations pass."""
     mysql = lab_rows(directory, "mysql")
     transport = lab_rows(directory, "transport")
@@ -120,6 +135,7 @@ def write_report(directory, run_id, cases, model, probes, mutations):
     if not expected.issubset(detected) or len(set(detected)) != len(mutations):
         raise ValueError("Missing, duplicate or undetected protocol mutations")
     report = dict(
+        stack=stack, versions=verified_versions(directory, stack, versions),
         run_id=run_id, completed_at=datetime.now(timezone.utc).isoformat(), github_sha=os.getenv("GITHUB_SHA"),
         scope="redis.consistency single key, primary reads, successful cache finalization",
         highest_verified_level=max(REQUIRED),

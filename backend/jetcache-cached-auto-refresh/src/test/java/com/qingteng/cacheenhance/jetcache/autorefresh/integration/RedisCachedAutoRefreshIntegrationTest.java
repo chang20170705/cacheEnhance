@@ -33,6 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
                 "jetcache.remote.default.type=redis.consistency",
                 "jetcache.remote.default.uri=${JETCACHE_REDIS_URI:redis://127.0.0.1:6379/0}",
                 "spring.redis.url=${JETCACHE_REDIS_URI:redis://127.0.0.1:6379/0}",
+                "spring.data.redis.url=${JETCACHE_REDIS_URI:redis://127.0.0.1:6379/0}",
                 "jetcache.remote.default.keyPrefix=${JETCACHE_REDIS_KEY_PREFIX:it:consistency:20260509:}",
                 "jetcache.remote.default.expireAfterWriteInMillis=60000",
                 "jetcache.remote.default.valueEncoder=JAVA",

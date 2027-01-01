@@ -1,0 +1,258 @@
+{
+  "stack": "spring6",
+  "versions": {
+    "spring-core": "6.2.19",
+    "spring-boot": "3.5.16",
+    "spring-data-redis": "3.5.13",
+    "jetcache-core": "2.7.9",
+    "lettuce-core": "6.6.0.RELEASE",
+    "junit-jupiter-api": "5.12.2",
+    "mybatis-spring": "3.0.5"
+  },
+  "run_id": "5dcb925c7bf4424ab21506f36a3a34b7",
+  "completed_at": "2027-01-01T13:00:18.075900+00:00",
+  "github_sha": null,
+  "scope": "redis.consistency single key, primary reads, successful cache finalization",
+  "highest_verified_level": 3,
+  "levels": [
+    {
+      "level": 0,
+      "status": "passed",
+      "executions": {
+        "RedisConsistencySpringBootUsageTest#serviceCachedAndCacheUpdateUseConsistencyCache": 1,
+        "RedisConsistencySpringBootUsageTest#serviceCacheInvalidateRemovesCachedValue": 1
+      }
+    },
+    {
+      "level": 1,
+      "status": "passed",
+      "executions": {
+        "TransactionReviewTest#compareStaleFill": 1,
+        "RedisLuaIntegrationTest#casPutReadLoadConflictDoesNotWriteValue": 1,
+        "RedisLuaIntegrationTest#missingVersionDoesNotMatchInitialSnapshot": 1,
+        "SharedLoadIntegrationTest#committedInvalidationDoesNotShareAnOldLoad": 5,
+        "DirectPutInLoaderTest#explicitWriteTakesANewVersionAndRejectsTheOlderFill": 1
+      }
+    },
+    {
+      "level": 2,
+      "status": "passed",
+      "executions": {
+        "TransactionReviewTest#publicationWaitsForPhysicalCommit": 2,
+        "TransactionReviewTest#normalReturnAfterRollbackOnlyDoesNotPublish": 1,
+        "TransactionReviewTest#requiredJoiningOuterTxMustNotPublishRollback": 1,
+        "TransactionReviewTest#checkedUpdateFailureInvalidatesCommittedValue": 1,
+        "TransactionReviewTest#checkedFailureWithRollbackForEvictsAndReloadsOriginalValue": 1,
+        "TransactionReviewTest#failedAfterCommitCallbackInvalidatesOriginalUpdateKey": 1,
+        "TransactionReviewTest#exceptionalInvalidationStillRunsAfterOuterRollback": 1
+      }
+    },
+    {
+      "level": 3,
+      "status": "passed",
+      "executions": {
+        "ScheduleAuditTest#oneReaderWithOneOrTwoWriters": 1,
+        "SeededConcurrencyTest#replayMixedHistories": 1,
+        "RedisScriptFailureTransactionTest#repeatedTimeoutsReportFailureEvenIfRedisExecutedTheScript": 2
+      }
+    },
+    {
+      "level": 4,
+      "status": "unsupported",
+      "reason": "CRASH: DB=B, cache=A, next=A before explicit compensation"
+    }
+  ],
+  "test_executions": 271,
+  "seeded": "SEEDED seed=20260101 cases=96 controls=2 warm=48 cold=48 fresh=6 absent=90",
+  "mutations": [
+    "C1",
+    "C2",
+    "C3",
+    "C4",
+    "C5",
+    "C6",
+    "C7",
+    "T1",
+    "T2",
+    "T3",
+    "T4",
+    "L1",
+    "R1",
+    "R2",
+    "F1",
+    "F2",
+    "F3",
+    "F4"
+  ],
+  "model": [
+    "Model and Redis histories agree: 1700"
+  ],
+  "probes": [
+    "PROBE Writer JVM published B then invalidated all six keys",
+    "PROBE Reader JVM 6/6: R1=A, R2=B, Redis=B, one reload per key",
+    "PROBE Controls 6/6: REMOVE-only=2, PUT-only=1, untouched=3",
+    "PROBE 4 JVMs key=race:{shared} begin=BC commit=BC finish=CB owners=0/1/2/1/0 R1=A R2=B staleFill=miss reloads=1 truth=hit=C",
+    "PROBE 4 JVMs key=race:{shared} begin=BC commit=CB finish=BC owners=0/1/2/1/0 R1=A R2=C staleFill=miss reloads=1 truth=hit=B",
+    "PROBE 40 waves x 24 requests, 40 actual loads"
+  ],
+  "mysql": [
+    {
+      "isolation": "READ_COMMITTED",
+      "scenario": "PLAIN",
+      "db": "B",
+      "cache_before_read": "A",
+      "next_read": "A",
+      "reloads": "0",
+      "version": "",
+      "owners": "0",
+      "lock_observed": "false",
+      "compensated": "false"
+    },
+    {
+      "isolation": "READ_COMMITTED",
+      "scenario": "UPDATE",
+      "db": "B",
+      "cache_before_read": "B",
+      "next_read": "B",
+      "reloads": "0",
+      "version": "1",
+      "owners": "0",
+      "lock_observed": "false",
+      "compensated": "false"
+    },
+    {
+      "isolation": "READ_COMMITTED",
+      "scenario": "INVALIDATE",
+      "db": "B",
+      "cache_before_read": "MISS",
+      "next_read": "B",
+      "reloads": "1",
+      "version": "1",
+      "owners": "0",
+      "lock_observed": "false",
+      "compensated": "false"
+    },
+    {
+      "isolation": "READ_COMMITTED",
+      "scenario": "ROLLBACK",
+      "db": "A",
+      "cache_before_read": "A",
+      "next_read": "A",
+      "reloads": "0",
+      "version": "1",
+      "owners": "0",
+      "lock_observed": "false",
+      "compensated": "false"
+    },
+    {
+      "isolation": "READ_COMMITTED",
+      "scenario": "LOCK_WAIT",
+      "db": "C",
+      "cache_before_read": "MISS",
+      "next_read": "C",
+      "reloads": "1",
+      "version": "4",
+      "owners": "0",
+      "lock_observed": "true",
+      "compensated": "false"
+    },
+    {
+      "isolation": "READ_COMMITTED",
+      "scenario": "CRASH",
+      "db": "B",
+      "cache_before_read": "A",
+      "next_read": "A",
+      "reloads": "0",
+      "version": "0",
+      "owners": "0",
+      "lock_observed": "false",
+      "compensated": "true"
+    },
+    {
+      "isolation": "REPEATABLE_READ",
+      "scenario": "PLAIN",
+      "db": "B",
+      "cache_before_read": "A",
+      "next_read": "A",
+      "reloads": "0",
+      "version": "",
+      "owners": "0",
+      "lock_observed": "false",
+      "compensated": "false"
+    },
+    {
+      "isolation": "REPEATABLE_READ",
+      "scenario": "UPDATE",
+      "db": "B",
+      "cache_before_read": "B",
+      "next_read": "B",
+      "reloads": "0",
+      "version": "1",
+      "owners": "0",
+      "lock_observed": "false",
+      "compensated": "false"
+    },
+    {
+      "isolation": "REPEATABLE_READ",
+      "scenario": "INVALIDATE",
+      "db": "B",
+      "cache_before_read": "MISS",
+      "next_read": "B",
+      "reloads": "1",
+      "version": "1",
+      "owners": "0",
+      "lock_observed": "false",
+      "compensated": "false"
+    },
+    {
+      "isolation": "REPEATABLE_READ",
+      "scenario": "ROLLBACK",
+      "db": "A",
+      "cache_before_read": "A",
+      "next_read": "A",
+      "reloads": "0",
+      "version": "1",
+      "owners": "0",
+      "lock_observed": "false",
+      "compensated": "false"
+    },
+    {
+      "isolation": "REPEATABLE_READ",
+      "scenario": "LOCK_WAIT",
+      "db": "C",
+      "cache_before_read": "MISS",
+      "next_read": "C",
+      "reloads": "1",
+      "version": "4",
+      "owners": "0",
+      "lock_observed": "true",
+      "compensated": "false"
+    },
+    {
+      "isolation": "REPEATABLE_READ",
+      "scenario": "CRASH",
+      "db": "B",
+      "cache_before_read": "A",
+      "next_read": "A",
+      "reloads": "0",
+      "version": "0",
+      "owners": "0",
+      "lock_observed": "false",
+      "compensated": "true"
+    }
+  ],
+  "transport": [
+    {
+      "scenario": "timeout_retry",
+      "elapsed_ms": "986",
+      "version": "3",
+      "cache": "absent"
+    },
+    {
+      "scenario": "reconnect",
+      "elapsed_ms": "84",
+      "version": "3",
+      "cache": "B"
+    }
+  ]
+}

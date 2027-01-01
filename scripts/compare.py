@@ -12,6 +12,7 @@ import uuid
 import xml.etree.ElementTree as ET
 
 from lab import ROOT, container, docker, execute, mysql, wait_for
+from stacks import maven_args
 
 SHARED = ("spring-redis", "spring-redis-sync", "spring-redis-tx", "spring-redis-tx-inner",
           "spring-redis-locking-sync", "spring-redis-tx-inner-locking-sync", "redisson", "redisson-sync",
@@ -23,24 +24,17 @@ LAB = ROOT / "labs/provider-comparison"
 
 
 STACKS = {
-    "spring5": ["-Dmaven.compiler.release=8"],
+    "spring5": maven_args("spring5"),
     "spring6": [
-        "-Dspring.boot.version=3.5.16",
-        "-Dspring.framework.version=6.2.19",
-        "-Djetcache.version=2.7.9",
-        "-Dredisson.version=4.9.0",
-        "-Dcompare.redis.version=3.5.13",
+        *maven_args("spring6"),
         "-Dcompare.caffeine.version=3.2.4",
         "-Dcompare.ehcache.version=3.10.9",
-        "-Dmaven.compiler.release=17",
-        "-Dmaven.compiler.parameters=true",
-        "-Djunit.version=5.12.2",
         "-Dcompare.spring6=true",
     ],
 }
 
 
-def run(out, providers, rounds, marker, flags):
+def run(out, providers, rounds, marker, flags, test_class="ComparisonTest"):
     with ExitStack() as stack:
         redis, port = stack.enter_context(container("redis:7-alpine", 6379, "redis-server", "--save", "",
                                                     "--appendonly", "no"))
@@ -53,9 +47,9 @@ def run(out, providers, rounds, marker, flags):
         mysql(stack, env)
         execute(["mvn", "-B", "-ntp", "-f", "backend/JetCacheEnhancerProject/pom.xml", "-Pcomparison",
                  "-pl", ":provider-comparison", "-am", *flags,
-                 "-Dtest=ComparisonTest", "-Dsurefire.failIfNoSpecifiedTests=false",
+                 f"-Dtest={test_class}", "-Dsurefire.failIfNoSpecifiedTests=false",
                  f"-DcacheEnhance.comparisonId={marker}", "clean", "test"], env, 1800)
-    report, = (LAB / "target/surefire-reports").glob("TEST-*.ComparisonTest.xml")
+    report, = (LAB / "target/surefire-reports").glob(f"TEST-*.{test_class}.xml")
     suite = ET.parse(report).getroot()
     token = suite.find("./properties/property[@name='cacheEnhance.comparisonId']")
     if (token is None or token.get("value") != marker or suite.get("tests") != "1"

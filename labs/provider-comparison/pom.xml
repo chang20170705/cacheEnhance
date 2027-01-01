@@ -10,7 +10,6 @@
     </parent>
     <artifactId>provider-comparison</artifactId>
     <properties>
-        <compare.redis.version>2.7.5</compare.redis.version>
         <compare.caffeine.version>2.9.3</compare.caffeine.version>
         <compare.ehcache.version>3.10.8</compare.ehcache.version>
         <maven.deploy.skip>true</maven.deploy.skip>
@@ -56,7 +55,6 @@
         <dependency>
             <groupId>org.springframework.data</groupId>
             <artifactId>spring-data-redis</artifactId>
-            <version>${compare.redis.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>

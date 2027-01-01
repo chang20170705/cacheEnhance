@@ -29,7 +29,7 @@
 
 3 级要解决两个实例都提交成功的问题。让 B 先提交、C 后提交，再故意让 B 最晚更新缓存。CacheEnhance 此时让 Redis 留空，下一次查询从主库读到 C。少一次命中，避免把先提交的 B 当作最新值。4 级还要覆盖写进程根本没机会做缓存处理的情况，当前组件尚不能自动恢复。
 
-执行 `python3 scripts/verify.py --capabilities` 可以验证这套项目分级的 0 到 3 级，并看到第 4 级的崩溃反例。[验收规约和判定表](https://github.com/chang20170705/cacheEnhance/blob/main/docs/capabilities-zh.md)列出了每一步该检查什么。
+执行 `python3 scripts/verify.py --capabilities`，或追加 `--stack spring6` 切换版本，可以验证这套项目分级的 0 到 3 级，并看到第 4 级的崩溃反例。[验收规约和判定表](https://github.com/chang20170705/cacheEnhance/blob/main/docs/capabilities-zh.md)列出了每一步该检查什么。
 
 ## 同样一次保存，为什么刷新两次看到的标题不同？
 
@@ -41,11 +41,13 @@
 | --- | --- |
 | 五个项目的普通加载 | 0 级。顺序读写正确，慢读可将旧值填回来 |
 | 原生 JetCache 加防击穿、Redisson 开同步加载 | 0 级。上述两次刷新甚至都读到 A |
-| Spring Data Redis 同步加载并启用加锁写入器 | 2.7.5 组为 0 级。3.5.13 组观察到写方等待，放行后读对，1 级待证 |
-| Caffeine、Ehcache 本地同步加载 | 0 级已证。写方等待慢读持有的锁，放行后读对，1 级待证 |
-| CacheEnhance 加防击穿 | 两次都读到 B。项目基线另经完整验收达到 3 级，尚未支持 4 级 |
+| Spring Data Redis 同步加载并启用加锁写入器 | 2.7.5 组为 0 级。3.5.13 组通过 1 级，同 JVM 与双 JVM 均观测到写方等锁 |
+| Caffeine、Ehcache 本地同步加载 | 本次实测版本在同一 JVM、同一缓存实例下达到 1 级 |
+| CacheEnhance 加防击穿 | 两次都读到 B。Spring 5、Spring 6 均通过 3 级完整验收，尚未支持 4 级 |
 
-写方一直在等，实验就没法在写方完成后、慢读结束前插入第一次刷新。要确认这类配置的 1 级能力，还要证明在声明的范围内，相关入口都遵守同一套互斥规则。它们在 2 级的提交后异常用例中也出现了旧值。这些结论只适用于表中的调用路径，不能推广到整个产品。
+**等一等也能保护保存后的读取。** 我们用[补验](https://github.com/chang20170705/cacheEnhance/blob/main/docs/level-one-zh.md)确认了锁的范围。写方等旧回填完成，再更新或删除。同一组实验里，主库已提交、写方法还没返回时进入的请求仍可能读到 A。写方完成后才发起的两次读取都得到了 B。Redis 加锁组还有一个成本，同一缓存区域里改另一个商品也可能要等。
+
+这几组在提交后回调抛错的 2 级用例里仍留下了旧值。等级只评价被测版本和入口。Caffeine 对加载中空键的失效语义没有给出接口保证，升级时需要复测。
 
 [查看逐配置结果、原始 CSV 和复跑命令](https://github.com/chang20170705/cacheEnhance/blob/main/docs/provider-comparison-zh.md)
 

@@ -8,8 +8,15 @@ on:
       - '.github/workflows/compare.yml'
       - 'labs/provider-comparison/**'
       - 'scripts/compare.py'
+      - 'scripts/level_one.py'
+      - 'scripts/stacks.py'
+      - 'scripts/lab.py'
+      - 'backend/JetCacheEnhancerProject/pom.xml'
+      - 'docs/results/level-one/**'
+      - 'docs/results/capabilities*.json'
       - 'scripts/test_compare*.py'
       - 'docs/provider-comparison-zh.md'
+      - 'docs/level-one-zh.md'
       - 'docs/results/comparison/**'
 
 permissions:
@@ -36,15 +43,18 @@ jobs:
             backend/**/pom.xml
             labs/provider-comparison/pom.xml
             scripts/compare.py
+            scripts/stacks.py
       - name: Check evidence handling
         run: python3 -m unittest discover -s scripts -p 'test_compare*.py'
       - name: Collect fresh observations
         run: python3 scripts/compare.py --stack ${{ matrix.stack }} --rounds 1 --out labs/results/compare
       - name: Recheck observations and print the scenario matrix
         run: python3 scripts/compare.py --check labs/results/compare
+      - name: Verify L1 lock evidence and stale-fill controls
+        run: python3 scripts/level_one.py --stack ${{ matrix.stack }} --rounds 2 --out labs/results/level-one
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: comparison-${{ matrix.stack }}
-          path: labs/results/compare/
+          path: labs/results/
           if-no-files-found: error

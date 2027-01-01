@@ -78,6 +78,14 @@ sequenceDiagram
 
 本项目在回源前记录版本和是否已有写入者。若取快照时存在活跃写入者，即使版本相同也放弃回填，因为写方可能已经推进版本、主库却还没有提交。其余回填由 Lua 在一次操作内核对版本并写值。等待者只接收加载结束信号，醒来重读缓存。其他实现也可以通过串行化等方式满足同一条件。
 
+**串行化的验收分支。** 在 R1 查得 A 后，W 已经提交 B 却还在等。如果写方必须等旧回填结束，就无法人为插入“T2 已完成但旧回填仍未执行”的时序。此时需要同时满足以下条件。
+
+1. 检查当前版本的真实加载、更新和删除入口，确认计算和写入相互约束。运行时还要确认写线程等待 R1 持有的锁，或同时取得共享锁键和等待调用栈等证据。超时只能标记未决。
+2. 放行旧读前增加一个等待者。这个请求在 T2 前进入，允许读到 A 或 B。另跑不加等待者的用例，排除由该请求修复错误的可能。
+3. 放行后验证写方能完成，缓存为空或等于 B。再独立读两次，均须返回 B，并核对实际回源次数。共享缓存还需跨 JVM 验证。用不具备同等保护的配置重放相同过程，要求确实能观察到旧回填。
+
+[补验案例](level-one-zh.md)包含具体调用链、反例和异键成本。结论只覆盖这些入口。若业务将可见性起点提前到主库提交瞬间，必须另做测试。
+
 ### 2 级 · 以数据库最终结果为准
 
 1 级假设写方已经知道应该发布 B。加入事务后，业务方法只能提供候选值。验收要特意制造方法结果与事务结果相反的情况。
@@ -128,15 +136,20 @@ sequenceDiagram
 
 **本项目 0 到 3 级的前提**包括可信主库回源、所有相关写入口参与同一协议、写方有机会完成缓存处理。各实例共享 Redis 主节点、键映射和版本协议，版本记录和写标记在在途读写期间持续有效。缓存切面应包围 Spring 事务切面。绕过协议手工拼接 GET、查库、PUT，延迟从库、跨键快照、Redis 状态回退或元数据被提前淘汰均超出本次范围。详见[接入前提和事务行为](consistency-contract-zh.md)。
 
-## 一条命令验证 0 到 3 级
+## 分别验证两套环境的 0 到 3 级
 
 准备 JDK 17、Maven、Python 3.8 或以上版本和本地 Docker，在干净工作目录执行。脚本会启动专用 Redis 和 MySQL，不要与其他 Maven 构建共用同一目录。
 
 ```sh
 python3 scripts/verify.py --capabilities
+python3 scripts/verify.py --capabilities --stack spring6
 ```
 
-成功时，终端打印本次唯一的 `labs/results/capabilities-<运行编号>/capabilities.json` 路径。GitHub Actions 的 `redis` 任务上传 `cacheenhance-capabilities` 和 `cacheenhance-mutations` 两份资料。用本次运行编号和 CI 的提交号确认来源。查看[本地验收样本](results/capabilities.json)时请注意，它记录 2027-01-01 使用 `d517377` 所收录的验收脚本及 `45223c5` 的业务代码完成的本地实验，271 项执行未跳过，18 个变异均被检出。本地工作副本不带 GitHub 运行环境，报告中的 `github_sha` 为空。CI 报告由 Actions 注入对应提交号。日常验收不读取仓库中的历史 CSV。
+第一条运行项目基线，第二条使用 Spring 6。两套分别运行完整验收。成功时，终端打印本次唯一的 `labs/results/capabilities-<运行编号>/capabilities.json` 路径。GitHub Actions 的 `redis` 任务上传 `cacheenhance-capabilities` 和 `cacheenhance-mutations` 两份资料。用本次运行编号和 CI 的提交号确认来源。查看[本地验收样本](results/capabilities.json)时请注意，它记录 2027-01-01 使用 `d517377` 所收录的验收脚本及 `45223c5` 的业务代码完成的本地实验，271 项执行未跳过，18 个变异均被检出。本地工作副本不带 GitHub 运行环境，报告中的 `github_sha` 为空。CI 报告由 Actions 注入对应提交号。日常验收不读取仓库中的历史 CSV。
+
+[Spring 6 本地完整验收](results/capabilities-spring6.json)使用 Spring Framework 6.2.19、Boot 3.5.16、JetCache 2.7.9、Lettuce 6.6.0、Spring Data Redis 3.5.13 和 MyBatis-Spring 3.0.5。29 个测试类共 271 次执行，无跳过。1,700 条模型时序、96 条带种子时序及 2 条对照、两种四 JVM 顺序、12 条 MySQL 记录和 Redis 故障实验通过，[18 个定向变异](results/mutations-spring6.csv)全部被指定断言检出。崩溃后仍需显式补偿，最高为 3 级。
+
+CI 的 `redis-spring6` 任务上传 `cacheenhance-capabilities-spring6` 与 `cacheenhance-mutations-spring6`。测试工具按模块从 Surefire 报告读取实际加载的 JAR，检查主测、独立实验和各变异副本，避免一部分回退到旧依赖。详见[版本检查](../scripts/stacks.py)。
 
 - **通过**要求命令退出码为 0，本次报告中 `highest_verified_level=3`，0 到 3 级均为 `passed`，4 级为 `unsupported`。
 - **失败或证据不完整**会使命令非零退出。遇到数据库启动失败、关键测试跳过、时序缺失、反例没有复现或变异漏检，本轮不授予等级。请查看失败步骤，不要用上次的报告代替。
@@ -152,7 +165,7 @@ python3 scripts/verify.py --capabilities
 | 3 级 | 独立模型逐条比对 Redis 的 1,700 种简化调度。真实 Spring/H2 事务另跑 96 条带种子的时序和 2 条对照。四 JVM 反序收尾探针用原子文件模拟提交。双 JVM 的 MySQL 测试独立验证真实 InnoDB 行锁 |
 | 故障及反例 | Redis 服务暂停触发一次真实超时和补试，断开连接后重连。MySQL 提交后退出用来复现 4 级缺口。18 个定向 Java/Lua 变异必须触发指定断言，编译失败不计检出 |
 
-[验证入口](../scripts/verify.py)给每轮分配新目录和运行编号。[分级检查](../scripts/capabilities.py)校验必测方法及执行次数、两种提交顺序、每个隔离级别的场景集合和实测结果。[反例测试](../scripts/test_capabilities.py)故意重复某一行来填满 12 行、移除行锁证据、改变回源数或伪造自动恢复，确认检查器会拒绝。可以单独运行 `python3 -m unittest discover -s scripts -p 'test_capabilities.py'` 检查判定逻辑，业务能力仍需跑完整命令。
+[验证入口](../scripts/verify.py)给每轮分配新目录和运行编号。[分级检查](../scripts/capabilities.py)校验必测方法及执行次数、两种提交顺序、每个隔离级别的场景集合和实测结果。[反例测试](../scripts/test_capabilities.py)故意重复某一行来填满 12 行、移除行锁证据、改变回源数或伪造自动恢复，确认检查器会拒绝。可以单独运行 `python3 -m unittest discover -s scripts -p 'test_capabilities*.py'` 检查判定逻辑，业务能力仍需跑完整命令。
 
 ### 用同一张表复核数据库和缓存
 

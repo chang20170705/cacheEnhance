@@ -13,6 +13,8 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 
+from stacks import RELEASE, check_runtime, maven_args
+
 ROOT = Path(__file__).resolve().parents[1]
 LAB = ROOT / "labs/cache-lab"
 MODES = ("benchmark", "memory", "multi", "mysql", "transport", "soak")
@@ -103,7 +105,7 @@ def run(args, out):
         if db:
             mysql(stack, env)
         command = ["mvn", "-B", "-ntp", "-f", "backend/JetCacheEnhancerProject/pom.xml",
-                   "-Plab", "-pl", ":cache-lab", "-am", "-Dmaven.compiler.release=8",
+                   "-Plab", "-pl", ":cache-lab", "-am", *maven_args(args.stack),
                    "-Dtest=LabTest", "-Dsurefire.failIfNoSpecifiedTests=false",
                    f"-DcacheEnhance.labId={run_id}", "clean", "test"]
         execute(command, env, (args.seconds if args.mode == "soak" else 0) + 1800)
@@ -115,6 +117,8 @@ def run(args, out):
         if (marker is None or marker.get("value") != run_id or suite.get("tests") != "1"
                 or any(suite.get(k) != "0" for k in ("failures", "errors", "skipped"))):
             raise RuntimeError("Stale, skipped or failed lab")
+        versions = check_runtime(suite, args.stack, "mybatis-spring")
+        (out / "runtime.json").write_text(json.dumps(dict(stack=args.stack, versions=versions), indent=2) + "\n")
         with (out / (args.mode + ".csv")).open(newline="") as results:
             rows = list(csv.DictReader(results))
         expected = {"benchmark": 18 * args.rounds, "multi": 6 * args.rounds,
@@ -128,6 +132,7 @@ def run(args, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=MODES)
+    parser.add_argument("--stack", choices=RELEASE, default="spring5")
     parser.add_argument("--out", type=Path, help="new output directory")
     parser.add_argument("--ops", type=int, default=5000)
     parser.add_argument("--rounds", type=int, default=3)

@@ -10,6 +10,7 @@
     </parent>
     <artifactId>cache-lab</artifactId>
     <properties>
+        <mybatis.spring.version>2.1.0</mybatis.spring.version>
         <maven.deploy.skip>true</maven.deploy.skip>
         <maven.install.skip>true</maven.install.skip>
     </properties>
@@ -49,7 +50,7 @@
         <dependency>
             <groupId>org.mybatis</groupId>
             <artifactId>mybatis-spring</artifactId>
-            <version>2.1.0</version>
+            <version>${mybatis.spring.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>
