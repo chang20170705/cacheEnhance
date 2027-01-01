@@ -43,6 +43,12 @@
 
     <profiles>
         <profile>
+            <id>comparison</id>
+            <modules>
+                <module>../../labs/provider-comparison</module>
+            </modules>
+        </profile>
+        <profile>
             <id>lab</id>
             <modules>
                 <module>../../labs/cache-lab</module>

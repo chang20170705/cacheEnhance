@@ -1,0 +1,50 @@
+name: Compare single-key cache behavior
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/compare.yml'
+      - 'labs/provider-comparison/**'
+      - 'scripts/compare.py'
+      - 'scripts/test_compare*.py'
+      - 'docs/provider-comparison-zh.md'
+      - 'docs/results/comparison/**'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: [spring5, spring6]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: |
+            backend/**/pom.xml
+            labs/provider-comparison/pom.xml
+            scripts/compare.py
+      - name: Check evidence handling
+        run: python3 -m unittest discover -s scripts -p 'test_compare*.py'
+      - name: Collect fresh observations
+        run: python3 scripts/compare.py --stack ${{ matrix.stack }} --rounds 1 --out labs/results/compare
+      - name: Recheck observations and print the scenario matrix
+        run: python3 scripts/compare.py --check labs/results/compare
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: comparison-${{ matrix.stack }}
+          path: labs/results/compare/
+          if-no-files-found: error

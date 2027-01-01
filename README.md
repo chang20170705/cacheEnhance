@@ -9,6 +9,8 @@ A slow reader fetches A. A writer commits B and updates Redis. Can the reader st
 
 [Single-key consistency levels and acceptance tests (Chinese)](docs/capabilities-zh.md) define five project-specific levels. Run `python3 scripts/verify.py --capabilities` to check levels 0–3, from sequential access to overlapping writes across JVMs. Reads must use a trusted primary and writers must complete cache operations. Level 4 requires automatic recovery if a writer dies between commit and invalidation. Applications must currently provide that recovery path.
 
+[Compare 15 cache configurations on Spring 5 and 6 (Chinese)](docs/provider-comparison-zh.md). We tested Spring Data Redis, Redisson, JetCache, Caffeine, Ehcache and CacheEnhance against MySQL. The [reproduction guide](labs/provider-comparison/README.md) covers stale fills, transaction outcomes and out-of-order writes across JVMs.
+
 Reproduce the race from the repository root with JDK 17, Maven and Docker. The script creates and removes a disposable Redis instance.
 
 ```sh

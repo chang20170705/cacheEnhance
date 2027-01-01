@@ -2,6 +2,10 @@
 
 一个只断言“最后读到了 B”的测试很容易漏掉两种相反的错误。第一次回填可能已经写入 A，后续业务读取又把它修好了。也可能所有回填都被拒绝，每次请求都要查库。所以测试要先查 Redis 原值、版本和写标记，再放行下一次业务读取，并核对实际回源次数。
 
+## 用同一组时序对比不同组件
+
+在仓库根目录分别执行 `python3 scripts/compare.py --stack spring5 --rounds 3` 和 `python3 scripts/compare.py --stack spring6 --rounds 3`。每次启动独立的 MySQL 与 Redis。此命令成功表示证据收集完成，发现旧值会标记为 `counterexample`。请对照[对比报告](provider-comparison-zh.md)和[实验说明](../labs/provider-comparison/README.md)查看每种配置的结果。本项目的完整等级验收另行运行。
+
 ## 按能力等级验收
 
 运行 `python3 scripts/verify.py --capabilities` 可一并执行双 JVM MySQL 实验、Redis 断连和超时实验、下方全部测试及变异验证。成功时输出带本次运行编号的 JSON，记录必测方法、提交次序、两种事务隔离级别及崩溃边界。详见[五级定义与通过条件](capabilities-zh.md)。CI 在每次 main 推送和拉取请求中运行此命令。

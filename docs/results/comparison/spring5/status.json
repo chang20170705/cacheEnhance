@@ -1,0 +1,39 @@
+{
+  "state": "completed",
+  "run_id": "1b80066869cb4904a9c16e782e4bad54",
+  "start": "2027-01-01T12:12:11.510456+00:00",
+  "rounds": 3,
+  "providers": [
+    "spring-redis",
+    "spring-redis-sync",
+    "spring-redis-tx",
+    "spring-redis-tx-inner",
+    "spring-redis-locking-sync",
+    "spring-redis-tx-inner-locking-sync",
+    "redisson",
+    "redisson-sync",
+    "jetcache",
+    "jetcache-protected",
+    "cacheenhance",
+    "caffeine",
+    "caffeine-sync",
+    "ehcache",
+    "ehcache-sync"
+  ],
+  "stack": "spring5",
+  "versions": {
+    "redis": "7.4.9",
+    "mysql": "8.4.11",
+    "java": "17.0.20",
+    "spring-core": "5.3.23",
+    "spring-data-redis": "2.7.5",
+    "lettuce-core": "6.1.10.RELEASE",
+    "spring-boot": "2.7.5",
+    "redisson": "3.18.0",
+    "jetcache-core": "2.7.7",
+    "caffeine": "2.9.3",
+    "ehcache": "3.10.8",
+    "mysql-connector-j": "8.0.33"
+  },
+  "end": "2027-01-01T12:15:02.351581+00:00"
+}

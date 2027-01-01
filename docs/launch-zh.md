@@ -25,9 +25,29 @@
 
 ## 怎么判断一套缓存能保证到哪一步？
 
-我们把单键一致性分成五级。0 级先证明顺序读写能命中，1 级要拦住迟到的旧查询，2 级要正确处理提交和回滚。3 级再增加一个写方，让 B 先提交、C 后提交，故意让 B 最晚更新缓存。我们观察到 Redis 留空，下一次查询从主库读到 C。这正是 3 级允许的结果。4 级还要求写进程崩溃后自动恢复，当前组件没有这项能力。
+每升一级，我们都拿掉一个容易误判的假设。0 级先数回源次数，防止一套每次都查主库的代码也拿到“全对”。1 级让最先查到旧值的请求最后回填。2 级再把业务方法的返回和事务结果拆开看。比如回滚时留下 A 是对的，提交 B 之后回调才报错，继续命中 A 就错了。
+
+3 级要解决两个实例都提交成功的问题。让 B 先提交、C 后提交，再故意让 B 最晚更新缓存。CacheEnhance 此时让 Redis 留空，下一次查询从主库读到 C。少一次命中，避免把先提交的 B 当作最新值。4 级还要覆盖写进程根本没机会做缓存处理的情况，当前组件尚不能自动恢复。
 
 执行 `python3 scripts/verify.py --capabilities` 可以验证这套项目分级的 0 到 3 级，并看到第 4 级的崩溃反例。[验收规约和判定表](https://github.com/chang20170705/cacheEnhance/blob/main/docs/capabilities-zh.md)列出了每一步该检查什么。
+
+## 同样一次保存，为什么刷新两次看到的标题不同？
+
+我们用 Spring Data Redis、Redisson Spring Cache、JetCache、Caffeine 和 Ehcache 的 14 种接入配置，加上 CacheEnhance，在 Spring 5 和 Spring 6 环境各跑一次完整对照。每种时序都在两种 MySQL 隔离级别下各重复三轮，共 1,392 条记录。
+
+让 R1 先查到 A，暂缓回填。写方提交 B 并完成失效后，用户第一次刷新得到 B。等 R1 结束，第二次刷新却命中了 A。五个项目的普通加载配置都复现了这个顺序。如果只验收“保存后立刻读到了 B”，就会漏掉这类问题。
+
+| 测试配置 | 依照项目分级能确认什么 |
+| --- | --- |
+| 五个项目的普通加载 | 0 级。顺序读写正确，慢读可将旧值填回来 |
+| 原生 JetCache 加防击穿、Redisson 开同步加载 | 0 级。上述两次刷新甚至都读到 A |
+| Spring Data Redis 同步加载并启用加锁写入器 | 2.7.5 组为 0 级。3.5.13 组观察到写方等待，放行后读对，1 级待证 |
+| Caffeine、Ehcache 本地同步加载 | 0 级已证。写方等待慢读持有的锁，放行后读对，1 级待证 |
+| CacheEnhance 加防击穿 | 两次都读到 B。项目基线另经完整验收达到 3 级，尚未支持 4 级 |
+
+写方一直在等，实验就没法在写方完成后、慢读结束前插入第一次刷新。要确认这类配置的 1 级能力，还要证明在声明的范围内，相关入口都遵守同一套互斥规则。它们在 2 级的提交后异常用例中也出现了旧值。这些结论只适用于表中的调用路径，不能推广到整个产品。
+
+[查看逐配置结果、原始 CSV 和复跑命令](https://github.com/chang20170705/cacheEnhance/blob/main/docs/provider-comparison-zh.md)
 
 [Spring Boot 示例](https://github.com/chang20170705/cacheEnhance/blob/main/examples/spring-boot-demo/README_zh.md) · [算法与反例图解](https://github.com/chang20170705/cacheEnhance/blob/main/docs/stale-fill-zh.md) · [一致性保障规范](https://github.com/chang20170705/cacheEnhance/blob/main/docs/consistency-contract-zh.md)
 
