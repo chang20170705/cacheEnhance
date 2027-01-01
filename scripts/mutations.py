@@ -219,3 +219,4 @@ def run_mutations(baseline_id):
     print(f"Detected {detected}/{len(rows)} curated mutations. Report: {output}", flush=True)
     if not rows or detected != len(rows):
         raise SystemExit("Mutation verification failed")
+    return rows

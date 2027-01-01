@@ -27,7 +27,7 @@ MINIMUM_CASES = {
 
 
 def check_reports(run_id, backend=BACKEND):
-    total = 0
+    executions = []
     required = dict(MINIMUM_CASES)
     sources = sorted(backend.glob("*/src/test/java/**/*Test.java"))
     if not sources:
@@ -53,26 +53,46 @@ def check_reports(run_id, backend=BACKEND):
         minimum = required.pop(source.stem, 1)
         if len(cases) < minimum:
             raise SystemExit(f"Only {len(cases)} executions in {name}, expected at least {minimum}")
-        total += len(cases)
+        executions.extend(cases)
     if required:
         raise SystemExit(f"Missing required test classes: {sorted(required)}")
-    print(f"Verified {total} test executions across {len(sources)} classes, none skipped", flush=True)
+    print(f"Verified {len(executions)} test executions across {len(sources)} classes, none skipped", flush=True)
+    return executions
 
 
 def run(*command):
     subprocess.run(command, cwd=ROOT, check=True)
 
 
+def experiment(name, *args):
+    result = subprocess.run([sys.executable, EXPERIMENTS / name, *args], cwd=ROOT,
+                            stdout=subprocess.PIPE, text=True)
+    print(result.stdout, end="", flush=True)
+    result.check_returncode()
+    return result.stdout.splitlines()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mutations", action="store_true", help="also check the curated Java and Lua mutations")
+    parser.add_argument("--capabilities", action="store_true",
+                        help="require levels 0-3, including mutations, MySQL and Redis failure controls")
     args = parser.parse_args()
     run_id = uuid.uuid4().hex
+    if args.capabilities:
+        from capabilities import write_report
+        evidence = ROOT / "labs/results" / ("capabilities-" + run_id)
+        evidence.mkdir(parents=True, exist_ok=False)
+        # These probes run Maven clean. Run them before creating the baseline and mutation reports.
+        for mode in ("mysql", "transport"):
+            run(sys.executable, ROOT / "scripts/lab.py", mode, "--out", evidence / mode)
     run("./scripts/test-with-redis.sh", "-Dmaven.compiler.release=8", "-Dcache.case=-1",
         f"-DcacheEnhance.verificationId={run_id}", "clean", "verify")
-    check_reports(run_id)
-    run(sys.executable, EXPERIMENTS / "cache_fill_model.py", MODULE / "target/schedule-audit.csv")
-    run(sys.executable, EXPERIMENTS / "run-cross-jvm.py")
-    if args.mutations:
+    cases = check_reports(run_id)
+    model = experiment("cache_fill_model.py", MODULE / "target/schedule-audit.csv")
+    probes = experiment("run-cross-jvm.py")
+    if args.mutations or args.capabilities:
         from mutations import run_mutations
-        run_mutations(run_id)
+        mutations = run_mutations(run_id)
+    if args.capabilities:
+        write_report(evidence, run_id, cases, model, probes, mutations)

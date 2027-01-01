@@ -7,6 +7,8 @@ A slow reader fetches A. A writer commits B and updates Redis. Can the reader st
 
 [Consistency contract](docs/consistency-contract-zh.md) · [Micrometer and Grafana](monitoring/README.md) · [Benchmark results](docs/benchmark-zh.md) · [MySQL and Redis labs](labs/cache-lab/README.md) · [Illustrated walkthrough in Chinese](docs/stale-fill-zh.md) · [Engineering postmortem and multi-JVM lab (Chinese)](docs/consistency-postmortem-zh.md) · [Protocol and limitations](backend/jetcache-redis-consistency-enhancer/README.md)
 
+[Single-key consistency levels and acceptance tests (Chinese)](docs/capabilities-zh.md) define five project-specific levels. Run `python3 scripts/verify.py --capabilities` to check levels 0–3, from sequential access to overlapping writes across JVMs. Reads must use a trusted primary and writers must complete cache operations. Level 4 requires automatic recovery if a writer dies between commit and invalidation. Applications must currently provide that recovery path.
+
 Reproduce the race from the repository root with JDK 17, Maven and Docker. The script creates and removes a disposable Redis instance.
 
 ```sh

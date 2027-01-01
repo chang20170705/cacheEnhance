@@ -23,6 +23,12 @@
 
 还有一个重要边界。我们在 MySQL 提交 B 后、失效前终止写进程，下一次请求仍然命中 A。进程来不及发送命令，重试也无从发生。这段窗口需要业务侧可靠补偿。核价、扣库存等关键决策应直接走权威事务路径。
 
+## 怎么判断一套缓存能保证到哪一步？
+
+我们把单键一致性分成五级。0 级先证明顺序读写能命中，1 级要拦住迟到的旧查询，2 级要正确处理提交和回滚。3 级再增加一个写方，让 B 先提交、C 后提交，故意让 B 最晚更新缓存。我们观察到 Redis 留空，下一次查询从主库读到 C。这正是 3 级允许的结果。4 级还要求写进程崩溃后自动恢复，当前组件没有这项能力。
+
+执行 `python3 scripts/verify.py --capabilities` 可以验证这套项目分级的 0 到 3 级，并看到第 4 级的崩溃反例。[验收规约和判定表](https://github.com/chang20170705/cacheEnhance/blob/main/docs/capabilities-zh.md)列出了每一步该检查什么。
+
 [Spring Boot 示例](https://github.com/chang20170705/cacheEnhance/blob/main/examples/spring-boot-demo/README_zh.md) · [算法与反例图解](https://github.com/chang20170705/cacheEnhance/blob/main/docs/stale-fill-zh.md) · [一致性保障规范](https://github.com/chang20170705/cacheEnhance/blob/main/docs/consistency-contract-zh.md)
 
 [CacheEnhance 项目仓库](https://github.com/chang20170705/cacheEnhance)采用[源码可见许可](https://github.com/chang20170705/cacheEnhance/blob/main/LICENSE)，限制将受许可约束的内容交给 Claude 解析。

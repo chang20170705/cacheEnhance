@@ -95,12 +95,10 @@
 
 - [ ] **键和路由。** 对照所有实例的缓存区域、键前缀、转换器、序列化、读写路由及事务代理顺序。元数据前缀不得与业务键或其他元数据前缀冲突。涉及旧版特殊键映射时按[升级说明](../backend/jetcache-redis-consistency-enhancer/README.md#升级注意事项)统一切换，避免混跑。
 - [ ] **时间和容量。** 有限 TTL 的版本保留期按缓存 TTL 加 `versionTtlExtraInMillis` 计算，默认额外 30 分钟。核对最短保留期仍长于最长在途读写。默认写标记超时 60 秒、标记键 TTL 90 秒。前者应覆盖最长写入，后者必须严格大于前者。按[内存实测](benchmark-zh.md)自行压测容量，包含活跃写标记和版本键。
-- [ ] **验证。** 在独立目录依次运行下面三条命令。确认没有跳过或漏跑，逐条核对原生对照、行锁证据和崩溃后补偿。完整复现条件见[实验说明](../labs/cache-lab/README.md)。
+- [ ] **验证。** 在独立目录运行下方[分级验收命令](capabilities-zh.md)。确认没有跳过或漏跑，逐条核对原生对照、行锁证据和崩溃后补偿。完整复现条件见[实验说明](../labs/cache-lab/README.md)。
 - [ ] **灰度。** 选择读多写少的业务键，在所有关联写入口先完成一致的路由配置。按键分组对照主库回源量、缓存命中率、Redis 内存和 P99，给持续失效失败及补偿积压设置告警。
 - [ ] **故障演练与回退。** 验证能切回可信主库、排空旧版本在途调用、按原键补偿失效并核对下一次命中。切换实现时隔离新旧键空间或协调停写和排空，避免旧进程把过时结果写回正在使用的键。
 
 ```sh
-python3 scripts/verify.py --mutations
-python3 scripts/lab.py mysql
-python3 scripts/lab.py transport
+python3 scripts/verify.py --capabilities
 ```
