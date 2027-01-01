@@ -5,7 +5,7 @@
 
 数据库和 Redis 都已经写入 B，一个先读到 A 的慢请求却把 Redis 改回了 A。这个组件给 JetCache 的回填增加一次版本检查，阻止这个旧值继续影响后来的请求。
 
-[图解与实验](docs/stale-fill-zh.md) · [技术复盘与多 JVM 实验](docs/consistency-postmortem-zh.md) · [事务和并发边界](backend/jetcache-redis-consistency-enhancer/README.md)
+[性能实测](docs/benchmark-zh.md) · [MySQL 多实例与稳定性实验](labs/cache-lab/README.md) · [图解与实验](docs/stale-fill-zh.md) · [技术复盘与多 JVM 实验](docs/consistency-postmortem-zh.md) · [事务和并发边界](backend/jetcache-redis-consistency-enhancer/README.md)
 
 在仓库根目录用 JDK 17、Maven 和 Docker 运行对照实验。脚本创建临时 Redis，退出时自动清理。
 

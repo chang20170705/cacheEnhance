@@ -1,0 +1,13 @@
+isolation,scenario,db,cache_before_read,next_read,reloads,version,owners,lock_observed,compensated
+READ_COMMITTED,PLAIN,B,A,A,0,,0,false,false
+READ_COMMITTED,UPDATE,B,B,B,0,1,0,false,false
+READ_COMMITTED,INVALIDATE,B,MISS,B,1,1,0,false,false
+READ_COMMITTED,ROLLBACK,A,A,A,0,1,0,false,false
+READ_COMMITTED,LOCK_WAIT,C,MISS,C,1,4,0,true,false
+READ_COMMITTED,CRASH,B,A,A,0,0,0,false,true
+REPEATABLE_READ,PLAIN,B,A,A,0,,0,false,false
+REPEATABLE_READ,UPDATE,B,B,B,0,1,0,false,false
+REPEATABLE_READ,INVALIDATE,B,MISS,B,1,1,0,false,false
+REPEATABLE_READ,ROLLBACK,A,A,A,0,1,0,false,false
+REPEATABLE_READ,LOCK_WAIT,C,MISS,C,1,4,0,true,false
+REPEATABLE_READ,CRASH,B,A,A,0,0,0,false,true

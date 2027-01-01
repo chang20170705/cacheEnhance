@@ -1,0 +1,3 @@
+utc,elapsed_s,cycles,commits,rollbacks,invalidations,max_cycle_gap_ms
+2027-01-01T07:25:15.800646Z,0,1,1,0,0,344
+2027-01-01T07:25:30.606822Z,15,62,21,21,20,344

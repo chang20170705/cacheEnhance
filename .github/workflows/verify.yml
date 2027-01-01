@@ -32,3 +32,35 @@ jobs:
           name: cacheenhance-mutations
           path: backend/JetCacheEnhancerProject/target/mutations.csv
           if-no-files-found: ignore
+
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: |
+            backend/**/pom.xml
+            labs/**/pom.xml
+      - name: Exercise MySQL isolation, transaction overlap and crash controls
+        run: python3 scripts/lab.py mysql
+      - name: Verify Redis timeout and reconnection
+        run: python3 scripts/lab.py transport
+      - name: Smoke-test measurements and two persistent JVMs
+        run: |
+          python3 scripts/lab.py benchmark --rounds 1 --ops 300 --threads 4
+          python3 scripts/lab.py memory --keys 1000
+          python3 scripts/lab.py multi --rounds 1 --ops 1000 --threads 4
+          python3 scripts/lab.py soak --seconds 15
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lab-smoke
+          path: labs/results/
+          if-no-files-found: ignore

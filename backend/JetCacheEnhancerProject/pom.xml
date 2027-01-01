@@ -27,6 +27,15 @@
         <module>../jetcache-cached-auto-refresh</module>
     </modules>
 
+    <profiles>
+        <profile>
+            <id>lab</id>
+            <modules>
+                <module>../../labs/cache-lab</module>
+            </modules>
+        </profile>
+    </profiles>
+
     <properties>
         <maven.compiler.source>8</maven.compiler.source>
         <maven.compiler.target>8</maven.compiler.target>
